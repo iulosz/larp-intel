@@ -133,7 +133,17 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     // Keep the logic operation itself so the host uses the title's requested
     // operation instead of submitting an invalid blend/logic combination.
     if host.RenderTarget[0].LogicOpEnable.as_bool() {
-        host.RenderTarget[0].BlendEnable = false.into();
+        let target = &mut host.RenderTarget[0];
+        target.BlendEnable = false.into();
+        // These fields are inactive while logic ops are enabled. Replace
+        // title-side values with valid D3D12 defaults so malformed or
+        // uninitialized blend enums never reach the host driver.
+        target.SrcBlend = D3D12_BLEND_ONE;
+        target.DestBlend = D3D12_BLEND_ZERO;
+        target.BlendOp = D3D12_BLEND_OP_ADD;
+        target.SrcBlendAlpha = D3D12_BLEND_ONE;
+        target.DestBlendAlpha = D3D12_BLEND_ZERO;
+        target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
         host.IndependentBlendEnable = false.into();
     }
 
@@ -178,6 +188,12 @@ mod host_blend_tests {
         blend.IndependentBlendEnable = true.into();
         blend.RenderTarget[0].BlendEnable = true.into();
         blend.RenderTarget[0].LogicOpEnable = true.into();
+        blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ZERO;
+        blend.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+        blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_SUBTRACT;
+        blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ZERO;
+        blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+        blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_SUBTRACT;
 
         let fixed = host_blend(
             &blend,
@@ -187,6 +203,12 @@ mod host_blend_tests {
         assert!(!fixed.IndependentBlendEnable.as_bool());
         assert!(!fixed.RenderTarget[0].BlendEnable.as_bool());
         assert!(fixed.RenderTarget[0].LogicOpEnable.as_bool());
+        assert_eq!(fixed.RenderTarget[0].SrcBlend, D3D12_BLEND_ONE);
+        assert_eq!(fixed.RenderTarget[0].DestBlend, D3D12_BLEND_ZERO);
+        assert_eq!(fixed.RenderTarget[0].BlendOp, D3D12_BLEND_OP_ADD);
+        assert_eq!(fixed.RenderTarget[0].SrcBlendAlpha, D3D12_BLEND_ONE);
+        assert_eq!(fixed.RenderTarget[0].DestBlendAlpha, D3D12_BLEND_ZERO);
+        assert_eq!(fixed.RenderTarget[0].BlendOpAlpha, D3D12_BLEND_OP_ADD);
 
         // The caller's title state is owned separately and remains untouched.
         assert!(blend.IndependentBlendEnable.as_bool());
