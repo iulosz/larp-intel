@@ -119,28 +119,47 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
-/// The title's blend state as the host takes it: blending off on integer
-/// render targets. The console ignores blending there, and titles leave it
-/// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
+/// The title's blend state as the host takes it:
+/// - D3D12 requires logic operations to use RT0, with independent blending off
+///   and blending disabled on RT0. A title stream can leave both enable bits
+///   set, which is invalid for `CreateGraphicsPipelineState`.
+/// - D3D12 also rejects blending on integer render targets. The console
+///   ignores blending there, so disable it only for those host targets.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    let mut host = *blend;
+
+    // In D3D12, a logic operation is shared by all render targets: when RT0
+    // enables it, independent blending must be off and RT0 blending disabled.
+    // Keep the logic operation itself so the host uses the title's requested
+    // operation instead of submitting an invalid blend/logic combination.
+    if host.RenderTarget[0].LogicOpEnable.as_bool() {
+        let target = &mut host.RenderTarget[0];
+        target.BlendEnable = false.into();
+        // These fields are inactive while logic ops are enabled. Replace
+        // title-side values with valid D3D12 defaults so malformed or
+        // uninitialized blend enums never reach the host driver.
+        target.SrcBlend = D3D12_BLEND_ONE;
+        target.DestBlend = D3D12_BLEND_ZERO;
+        target.BlendOp = D3D12_BLEND_OP_ADD;
+        target.SrcBlendAlpha = D3D12_BLEND_ONE;
+        target.DestBlendAlpha = D3D12_BLEND_ZERO;
+        target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        host.IndependentBlendEnable = false.into();
+    }
+
     let count = (targets.NumRenderTargets as usize).min(8);
-    let per_target = blend.IndependentBlendEnable.as_bool();
+    let per_target = host.IndependentBlendEnable.as_bool();
     let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
+        host.RenderTarget[if per_target { i } else { 0 }]
             .BlendEnable
             .as_bool()
     };
     if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
+        return host;
     }
-    let mut host = *blend;
     if !per_target {
         host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
+        host.RenderTarget = [host.RenderTarget[0]; 8];
     }
     for i in 0..count {
         if integer_format(targets.RTFormats[i]) {
@@ -148,6 +167,86 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         }
     }
     host
+}
+
+#[cfg(test)]
+mod host_blend_tests {
+    use super::*;
+
+    fn render_targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
+        let mut targets = D3D12_RT_FORMAT_ARRAY::default();
+        targets.NumRenderTargets = formats.len() as u32;
+        for (slot, format) in formats.iter().copied().enumerate() {
+            targets.RTFormats[slot] = format;
+        }
+        targets
+    }
+
+    #[test]
+    fn disables_blending_and_independent_mode_for_rt0_logic_ops() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].BlendEnable = true.into();
+        blend.RenderTarget[0].LogicOpEnable = true.into();
+        blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ZERO;
+        blend.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+        blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_SUBTRACT;
+        blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ZERO;
+        blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+        blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_SUBTRACT;
+
+        let fixed = host_blend(
+            &blend,
+            &render_targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT]),
+        );
+
+        assert!(!fixed.IndependentBlendEnable.as_bool());
+        assert!(!fixed.RenderTarget[0].BlendEnable.as_bool());
+        assert!(fixed.RenderTarget[0].LogicOpEnable.as_bool());
+        assert_eq!(fixed.RenderTarget[0].SrcBlend, D3D12_BLEND_ONE);
+        assert_eq!(fixed.RenderTarget[0].DestBlend, D3D12_BLEND_ZERO);
+        assert_eq!(fixed.RenderTarget[0].BlendOp, D3D12_BLEND_OP_ADD);
+        assert_eq!(fixed.RenderTarget[0].SrcBlendAlpha, D3D12_BLEND_ONE);
+        assert_eq!(fixed.RenderTarget[0].DestBlendAlpha, D3D12_BLEND_ZERO);
+        assert_eq!(fixed.RenderTarget[0].BlendOpAlpha, D3D12_BLEND_OP_ADD);
+
+        // The caller's title state is owned separately and remains untouched.
+        assert!(blend.IndependentBlendEnable.as_bool());
+        assert!(blend.RenderTarget[0].BlendEnable.as_bool());
+    }
+
+    #[test]
+    fn preserves_blending_when_logic_ops_are_disabled() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].BlendEnable = true.into();
+
+        let fixed = host_blend(
+            &blend,
+            &render_targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT]),
+        );
+
+        assert!(!fixed.IndependentBlendEnable.as_bool());
+        assert!(fixed.RenderTarget[0].BlendEnable.as_bool());
+        assert!(!fixed.RenderTarget[0].LogicOpEnable.as_bool());
+    }
+
+    #[test]
+    fn keeps_integer_target_blend_workaround() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].BlendEnable = true.into();
+
+        let fixed = host_blend(
+            &blend,
+            &render_targets(&[
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R8_UINT,
+            ]),
+        );
+
+        assert!(fixed.IndependentBlendEnable.as_bool());
+        assert!(fixed.RenderTarget[0].BlendEnable.as_bool());
+        assert!(!fixed.RenderTarget[1].BlendEnable.as_bool());
+    }
 }
 
 impl GraphicsState {

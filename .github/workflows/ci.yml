@@ -7,6 +7,17 @@ on:
     branches: [main, amd-test, linux-test]
   merge_group:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: Which Windows build to generate
+        type: choice
+        required: true
+        default: release
+        options:
+          - release
+          - diagnostics
+          - both
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -122,8 +133,12 @@ jobs:
         run: cargo check --workspace --features diagnostics
 
       - name: Build release binary
-        if: steps.filter.outputs.code_changed == 'true'
+        if: steps.filter.outputs.code_changed == 'true' && (github.event_name != 'workflow_dispatch' || inputs.build_type == 'release' || inputs.build_type == 'both')
         run: cargo build --release -p larp
+
+      - name: Build diagnostics binary
+        if: steps.filter.outputs.code_changed == 'true' && github.event_name == 'workflow_dispatch' && (inputs.build_type == 'diagnostics' || inputs.build_type == 'both')
+        run: cargo build --profile diag -p larp --features diagnostics
 
       - name: Upload PR test binary (7-day artifact)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true'
@@ -131,5 +146,23 @@ jobs:
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload manual Release build (7-day artifact)
+        if: github.event_name == 'workflow_dispatch' && steps.filter.outputs.code_changed == 'true' && (inputs.build_type == 'release' || inputs.build_type == 'both')
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-release-${{ github.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload manual Diagnostics build (7-day artifact)
+        if: github.event_name == 'workflow_dispatch' && steps.filter.outputs.code_changed == 'true' && (inputs.build_type == 'diagnostics' || inputs.build_type == 'both')
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-diagnostics-${{ github.sha }}
+          path: target/diag/larp.exe
           retention-days: 7
           if-no-files-found: error
