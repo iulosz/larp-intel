@@ -2052,7 +2052,6 @@ fn worker_stack() -> Option<usize> {
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
-/// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
@@ -2742,8 +2741,9 @@ fn retire_crashed_worker(slot: usize) {
         jobs.get_mut(slot).and_then(Option::take)
     };
     let Some(pipeline) = pipeline else {
-        tracing::error!(worker = slot, "pipeline compiler guard: AV had no active pipeline record");
-        return;
+        crate::host::fail(format_args!(
+            "pipeline compiler guard: worker {slot} raised a low-address AV without an active pipeline record"
+        ));
     };
 
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
