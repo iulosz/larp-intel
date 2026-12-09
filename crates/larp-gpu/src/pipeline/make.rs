@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -144,6 +144,19 @@ impl Pending {
     /// finds the pipeline not queued.
     fn make(&self) {
         if self.made.get().is_some() {
+            return;
+        }
+        if is_bad_key(&self.key) {
+            SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                pipeline = %self.key,
+                shaders = ?self.shaders,
+                "pipeline: not made, its driver compiler key is in warm-bad.txt (LARP_WARM_BAD=0 ignores the list)"
+            );
+            let _ = self.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
+            done.notify_all();
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
@@ -2039,77 +2052,84 @@ fn worker_stack() -> Option<usize> {
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
+/// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         let (steady, while_held) = worker_count();
+        guard_start(steady);
+        let mut running = false;
         for i in 0..while_held {
-            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
-            if let Some(stack) = worker_stack() {
-                builder = builder.stack_size(stack);
-            }
-            let spawned = builder.spawn(move || {
-                    register_worker(i);
-                    // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
-                    // worker past them has its own, which no waiter raises by.
-                    let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
-                    let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
-                        (Some(lock), Some(mark)) => (lock, mark),
-                        _ => (&spare.0, &spare.1),
-                    };
-                    let mut raised: Option<bool> = None;
-                    loop {
-                        if leaves(i, steady, holding_input()) {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
-                        let asked = Instant::now();
-                        let p = next(i);
-                        // A draw asked for it before this worker took it: a
-                        // title thread may be waiting for it since it was
-                        // queued, and found no maker to raise then
-                        // ([`until_made`] raises at each wake, and the next
-                        // wake may be this pipeline made). Raised from the
-                        // start, and set back after it ([`after_made`]).
-                        if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
-                            BOOSTS.fetch_add(1, Ordering::Relaxed);
-                        }
-                        // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]); not over a raise
-                        // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(holding_input(), raise_in_hold());
-                        raised = set_own_priority(lock, mark, raised, want, |normal| {
-                            set_own_thread_priority(normal);
-                        });
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        {
-                            // Cleared however `make` ends: no stale maker
-                            // for a waiter to raise.
-                            let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
-                        }
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        // Raised by a waiter: only the worker sets itself
-                        // back, at its next pipeline ([`after_made`]).
-                        raised = after_made(lock, mark, raised);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
-            }
+            running |= spawn_worker(i, steady);
         }
         running
     })
+}
+
+/// Starts one worker in a stable slot. The compiler-crash watcher replaces
+/// a lost worker in the same slot so queue ownership and priority boosts stay
+/// consistent.
+fn spawn_worker(i: usize, steady: usize) -> bool {
+    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+    if let Some(stack) = worker_stack() {
+        builder = builder.stack_size(stack);
+    }
+    let spawned = builder.spawn(move || {
+        register_worker(i);
+        // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
+        // worker past them has its own, which no waiter raises by.
+        let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+        let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
+            (Some(lock), Some(mark)) => (lock, mark),
+            _ => (&spare.0, &spare.1),
+        };
+        let mut raised: Option<bool> = None;
+        loop {
+            if leaves(i, steady, holding_input()) {
+                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            let asked = Instant::now();
+            let p = next(i);
+            // A draw asked for it before this worker took it: a title
+            // thread may be waiting for it since it was queued, and found
+            // no maker to raise then ([`until_made`] raises at each wake).
+            if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
+                BOOSTS.fetch_add(1, Ordering::Relaxed);
+            }
+            // Below the title's own threads, but not while it is held at
+            // its menu, where it has little to do.
+            let want = raised_now(holding_input(), raise_in_hold());
+            raised = set_own_priority(lock, mark, raised, want, |normal| {
+                set_own_thread_priority(normal);
+            });
+            let began = Instant::now();
+            BUSY.fetch_add(1, Ordering::Relaxed);
+            {
+                // Both guards are unwound on a normal return or Rust panic.
+                // A low-address driver AV is handled by the vectored handler:
+                // that worker is parked and this job is retired by the watcher.
+                let _making = Making::new(&p.maker, worker_id(i));
+                let _compiling = Compile::begin(i, &p);
+                p.make();
+            }
+            BUSY.fetch_sub(1, Ordering::Relaxed);
+            // Raised by a waiter: only the worker sets itself back at its
+            // next pipeline ([`after_made`]).
+            raised = after_made(lock, mark, raised);
+            let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+            WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+            WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+            finished();
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(worker = i, error = %e, "host pipeline workers: one not started");
+        false
+    } else {
+        WORKERS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
 }
 
 /// Whether the workers run at normal priority while the title is held at
@@ -2402,6 +2422,8 @@ fn say_drained() {
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
+            compiler_guard_caught = GUARD_CAUGHT.load(Ordering::Relaxed),
+            compiler_guard_skipped = SKIPPED_BAD.load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
             short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
             watchdog_feeds = FEEDS.load(Ordering::Relaxed),
@@ -2481,6 +2503,410 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
+}
+
+/// Pipeline keys whose host compiler raised a low-address access violation
+/// on an Intel Arc worker. The list is tied to the shader translator, build,
+/// PCI adapter and user-mode driver version; changed inputs retry the key.
+const WARM_BAD_FILE: &str = "warm-bad.txt";
+static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
+
+const MAX_COMPILER_WORKERS: usize = BOOSTABLE;
+static CRASHED: [AtomicBool; MAX_COMPILER_WORKERS] =
+    [const { AtomicBool::new(false) }; MAX_COMPILER_WORKERS];
+static FAULT_ADDR: [AtomicU64; MAX_COMPILER_WORKERS] =
+    [const { AtomicU64::new(0) }; MAX_COMPILER_WORKERS];
+static FAULT_RIP: [AtomicU64; MAX_COMPILER_WORKERS] =
+    [const { AtomicU64::new(0) }; MAX_COMPILER_WORKERS];
+static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
+static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
+static STEADY_WORKERS: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static COMPILER_WORKER_SLOT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(usize::MAX) };
+    static COMPILER_PIPELINE_ACTIVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Auto-enable only on Intel discrete GPUs. Explicit `1` is useful for
+/// testing the same low-address driver-compiler guard on another adapter;
+/// `0` disables it.
+fn compiler_guard_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD") {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        ),
+        Err(_) => crate::host::host()
+            .is_some_and(|host| host.adapter_profile.is_intel_discrete()),
+    })
+}
+
+/// Tracks the pipeline a worker is making. The vectored handler reads only
+/// the thread-local marker and atomics; it never takes this mutex.
+struct Compile {
+    slot: usize,
+}
+
+impl Compile {
+    fn begin(slot: usize, pipeline: &Arc<Pending>) -> Self {
+        if slot < MAX_COMPILER_WORKERS && compiler_guard_enabled() {
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs.len() < MAX_COMPILER_WORKERS {
+                jobs.resize(MAX_COMPILER_WORKERS, None);
+            }
+            jobs[slot] = Some(Arc::clone(pipeline));
+            COMPILER_PIPELINE_ACTIVE.set(true);
+            COMPILER_WORKER_SLOT.set(slot);
+        }
+        Self { slot }
+    }
+}
+
+impl Drop for Compile {
+    fn drop(&mut self) {
+        if self.slot < MAX_COMPILER_WORKERS
+            && COMPILER_PIPELINE_ACTIVE.replace(false)
+        {
+            COMPILER_WORKER_SLOT.set(usize::MAX);
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = jobs.get_mut(self.slot) {
+                *job = None;
+            }
+        }
+    }
+}
+
+/// Installs a narrow Windows vectored-exception guard. It catches only an
+/// access violation below 64 KiB while a Larp pipeline worker is inside
+/// `Pending::make`; unrelated title exceptions and other worker faults pass
+/// through untouched. The failed worker is parked because unwinding through
+/// a vendor compiler is not safe. A watcher retires its job and replaces it.
+fn guard_start(steady_workers: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    if !compiler_guard_enabled() {
+        tracing::info!(
+            "pipeline compiler guard: off (not an Intel discrete adapter, or LARP_COMPILER_GUARD=0)"
+        );
+        return;
+    }
+    STEADY_WORKERS.store(steady_workers, Ordering::Release);
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: an unnamed auto-reset event, with no security attributes.
+        let event = unsafe {
+            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
+        };
+        if event.is_null() {
+            tracing::error!("pipeline compiler guard: could not create its watcher event");
+            return;
+        }
+        CRASH_EVENT.store(event as usize, Ordering::Release);
+
+        if let Err(error) = std::thread::Builder::new()
+            .name("larp-pipeline-compiler-watch".into())
+            .spawn(watch_compiler_crashes)
+        {
+            tracing::error!(%error, "pipeline compiler guard: could not start its watcher");
+            return;
+        }
+
+        // SAFETY: the callback remains installed for the process lifetime.
+        let handler = unsafe {
+            AddVectoredExceptionHandler(1, Some(compiler_crashed))
+        };
+        if handler.is_null() {
+            tracing::error!("pipeline compiler guard: Windows refused the exception handler");
+            return;
+        }
+        tracing::info!(
+            workers = steady_workers,
+            "pipeline compiler guard: Intel Arc low-address pipeline-worker AV protection is active"
+        );
+    });
+}
+
+/// The handler performs no allocation, logging, file I/O or locking. A
+/// caught worker is parked permanently; the watcher owns all recovery work.
+unsafe extern "system" fn compiler_crashed(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
+    use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
+
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: Windows supplies this record while dispatching the exception.
+    unsafe {
+        let pointers = &*info;
+        if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let record = &*pointers.ExceptionRecord;
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            || record.NumberParameters < 2
+            || record.ExceptionInformation[1] >= 0x10000
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if !COMPILER_PIPELINE_ACTIVE.try_with(|active| active.get()).unwrap_or(false) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let slot = COMPILER_WORKER_SLOT
+            .try_with(|value| value.get())
+            .unwrap_or(usize::MAX);
+        if slot >= MAX_COMPILER_WORKERS {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        // Prevent the Compile guard's Drop path from trying to run: this
+        // thread will never return from the vendor compiler.
+        let _ = COMPILER_PIPELINE_ACTIVE.try_with(|active| active.set(false));
+        FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+        FAULT_RIP[slot].store(pointers.ContextRecord.Rip, Ordering::Relaxed);
+        CRASHED[slot].store(true, Ordering::Release);
+
+        let event = CRASH_EVENT.load(Ordering::Acquire);
+        if event != 0 {
+            // SAFETY: the auto-reset event lives until process exit.
+            let _ = SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
+        }
+        loop {
+            // SAFETY: park the compromised worker; the watcher replaces it.
+            Sleep(u32::MAX - 1);
+        }
+    }
+}
+
+/// When an Intel compiler AV has left the driver unable to create any more
+/// pipelines, stop with the DRED/removal report instead of waiting forever.
+const COMPILER_STUCK_AFTER: Duration = Duration::from_secs(120);
+
+fn watch_compiler_crashes() {
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+    let created = || {
+        super::blobs::MADE.load(Ordering::Relaxed)
+            + super::blobs::LOADED.load(Ordering::Relaxed)
+    };
+    let mut stalled_since: Option<(Instant, u64)> = None;
+
+    loop {
+        let event = CRASH_EVENT.load(Ordering::Acquire);
+        if event == 0 {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let wait = if stalled_since.is_some() { 5_000 } else { INFINITE };
+        // SAFETY: the event remains valid for the lifetime of this process.
+        unsafe {
+            WaitForSingleObject(
+                event as windows_sys::Win32::Foundation::HANDLE,
+                wait,
+            )
+        };
+
+        for slot in 0..MAX_COMPILER_WORKERS {
+            if CRASHED[slot].swap(false, Ordering::AcqRel) {
+                retire_crashed_worker(slot);
+                stalled_since = Some((Instant::now(), created()));
+            }
+        }
+
+        if let Some((since, then)) = stalled_since {
+            if created() != then || making_now() == 0 {
+                stalled_since = None;
+            } else if since.elapsed() >= COMPILER_STUCK_AFTER {
+                crate::host::fail(format_args!(
+                    "pipeline compiler guard: no pipeline was created or loaded for {} s after an Intel driver compiler AV, with {} still being made; the driver appears stuck",
+                    COMPILER_STUCK_AFTER.as_secs(),
+                    making_now()
+                ));
+            }
+        }
+    }
+}
+
+fn retire_crashed_worker(slot: usize) {
+    let pipeline = {
+        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get_mut(slot).and_then(Option::take)
+    };
+    let Some(pipeline) = pipeline else {
+        tracing::error!(worker = slot, "pipeline compiler guard: AV had no active pipeline record");
+        return;
+    };
+
+    GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
+    let address = FAULT_ADDR[slot].load(Ordering::Relaxed);
+    let rip = FAULT_RIP[slot].load(Ordering::Relaxed);
+    tracing::error!(
+        worker = slot,
+        pipeline = %pipeline.key,
+        shaders = ?pipeline.shaders,
+        address = format_args!("{address:#x}"),
+        rip = format_args!("{rip:#x}"),
+        "Intel pipeline compiler access violation: pipeline quarantined and worker replaced"
+    );
+
+    let fingerprint = compiler_fingerprint();
+    let already_known = bad_keys(|keys| !keys.insert(pipeline.key.clone()));
+    if !already_known {
+        if let Some(directory) = super::blobs::dir() {
+            use std::io::Write;
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(directory.join(WARM_BAD_FILE))
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(
+                        file,
+                        "{} fp={} access-violation address={:#x} rip={:#x}",
+                        pipeline.key, fingerprint, address, rip
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "pipeline compiler guard: could not persist warm-bad pipeline key");
+                }
+            }
+        } else {
+            tracing::warn!("pipeline compiler guard: no pipeline cache folder; this pipeline quarantine lasts for this run only");
+        }
+    }
+
+    let _ = pipeline.made.set(None);
+    let _ = pipeline.maker.compare_exchange(
+        worker_id(slot),
+        0,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    std::sync::atomic::fence(Ordering::SeqCst);
+    {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
+        done.notify_all();
+    }
+
+    // The worker never returned from p.make(): account for its in-flight
+    // work, then determine whether D3D12 has already removed the device.
+    BUSY.fetch_sub(1, Ordering::Relaxed);
+    WORKERS.fetch_sub(1, Ordering::Relaxed);
+    finished();
+
+    let device_removed = crate::host::host().is_some_and(|host| {
+        // SAFETY: a plain device-removal query from the watcher thread.
+        unsafe { host.device.GetDeviceRemovedReason().is_err() }
+    });
+    if device_removed {
+        crate::host::fail(format_args!(
+            "pipeline compiler guard: Intel driver AV while making pipeline {}; D3D12 has already removed the device",
+            pipeline.key
+        ));
+    }
+
+    if !spawn_worker(slot, STEADY_WORKERS.load(Ordering::Acquire)) {
+        tracing::error!(worker = slot, "pipeline compiler guard: replacement worker could not be started");
+    }
+}
+
+/// The bad-pipeline file is ignored on disk when `LARP_WARM_BAD=0`.
+fn warm_bad_disabled() -> bool {
+    std::env::var_os("LARP_WARM_BAD")
+        .is_some_and(|value| value == std::ffi::OsStr::new("0"))
+}
+
+fn parse_bad_keys(contents: &str, fingerprint: &str) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        match parts.next().and_then(|tag| tag.strip_prefix("fp=")) {
+            Some(value) if value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                if value.eq_ignore_ascii_case(fingerprint) {
+                    keys.insert(key.to_owned());
+                }
+            }
+            _ => {
+                // Legacy/manual entries without a fingerprint apply to all
+                // driver and translator versions.
+                keys.insert(key.to_owned());
+            }
+        }
+    }
+    keys
+}
+
+fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
+    let mut stored = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = stored.get_or_insert_with(|| {
+        if warm_bad_disabled() {
+            return HashSet::new();
+        }
+        let contents = super::blobs::dir()
+            .and_then(|directory| std::fs::read_to_string(directory.join(WARM_BAD_FILE)).ok())
+            .unwrap_or_default();
+        if contents.is_empty() {
+            HashSet::new()
+        } else {
+            parse_bad_keys(&contents, &compiler_fingerprint())
+        }
+    });
+    f(keys)
+}
+
+fn is_bad_key(key: &str) -> bool {
+    bad_keys(|keys| keys.contains(key))
+}
+
+/// Fingerprint the compiler quarantine to the translator, adapter and
+/// installed user-mode driver. A driver or shader-emitter change retries keys.
+fn compiler_fingerprint() -> String {
+    let mut hash = blake3::Hasher::new();
+    for source in larp_shader::sources() {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    if let Some(host) = crate::host::host() {
+        hash.update(&host.adapter_profile.vendor_id().to_le_bytes());
+        hash.update(&host.adapter_profile.device_id().to_le_bytes());
+    }
+    hash.update(&compiler_driver_version().to_le_bytes());
+    hash.finalize().to_hex()[..16].to_owned()
+}
+
+/// DXGI's user-mode driver version for the selected adapter; zero if unavailable.
+fn compiler_driver_version() -> i64 {
+    static VERSION: OnceLock<i64> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::*;
+        let Some(host) = crate::host::host() else { return 0 };
+        // SAFETY: plain DXGI factory/adapter version queries for the live device.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| {
+                    factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                })
+                .and_then(|adapter| adapter.CheckInterfaceSupport(&IDXGIDevice::IID))
+                .unwrap_or(0)
+        }
+    })
 }
 
 /// `LARP_PRELOAD=1` (off unless set): the run only makes the pipelines the
@@ -3380,5 +3806,36 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+
+#[cfg(test)]
+mod compiler_guard_tests {
+    use super::parse_bad_keys;
+    use std::collections::HashSet;
+
+    #[test]
+    fn warm_bad_entries_are_bound_to_the_driver_fingerprint() {
+        let current = "0123456789abcdef";
+        let key_current = "a".repeat(32);
+        let key_stale = "b".repeat(32);
+        let key_legacy = "c".repeat(32);
+        let input = format!(
+            "# warm-bad cache\n{key_current} fp={current} access-violation\n{key_stale} fp=ffffffffffffffff stale\n{key_legacy} manually-added\n"
+        );
+        assert_eq!(
+            parse_bad_keys(&input, current),
+            HashSet::from([key_current, key_legacy.clone()])
+        );
+        assert_eq!(
+            parse_bad_keys(&input, "ffffffffffffffff"),
+            HashSet::from([key_stale, key_legacy])
+        );
+    }
+
+    #[test]
+    fn warm_bad_parser_ignores_blank_and_comment_lines() {
+        assert!(parse_bad_keys("\n  \n# comment\n", "0123456789abcdef").is_empty());
     }
 }
