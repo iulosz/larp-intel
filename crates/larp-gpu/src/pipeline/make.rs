@@ -2693,7 +2693,7 @@ unsafe extern "system" fn compiler_crashed(
         // thread will never return from the vendor compiler.
         let _ = COMPILER_PIPELINE_ACTIVE.try_with(|active| active.set(false));
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        FAULT_RIP[slot].store(pointers.ContextRecord.Rip, Ordering::Relaxed);
+        FAULT_RIP[slot].store((*pointers.ContextRecord).Rip, Ordering::Relaxed);
         CRASHED[slot].store(true, Ordering::Release);
 
         let event = CRASH_EVENT.load(Ordering::Acquire);
