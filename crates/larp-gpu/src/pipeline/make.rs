@@ -2634,12 +2634,25 @@ fn guard_start(steady_workers: usize) {
     });
 }
 
+/// The exception filter is deliberately narrower than "any crash on
+/// a worker": only a null/near-null access violation in the guarded pipeline
+/// build window is considered a compiler failure.
+const COMPILER_AV_ADDRESS_LIMIT: usize = 0x1_0000;
+const STATUS_ACCESS_VIOLATION: u32 = 0xC0000005;
+
+fn compiler_av_candidate(code: u32, address: usize, compiling: bool, slot: usize) -> bool {
+    code == STATUS_ACCESS_VIOLATION
+        && address < COMPILER_AV_ADDRESS_LIMIT
+        && compiling
+        && slot < MAX_COMPILER_WORKERS
+}
+
 /// The handler performs no allocation, logging, file I/O or locking. A
 /// caught worker is parked permanently; the watcher owns all recovery work.
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
 
@@ -2653,19 +2666,22 @@ unsafe extern "system" fn compiler_crashed(
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let record = &*pointers.ExceptionRecord;
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || record.NumberParameters < 2
-            || record.ExceptionInformation[1] >= 0x10000
-        {
+        if record.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        if !COMPILER_PIPELINE_ACTIVE.try_with(|active| active.get()).unwrap_or(false) {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
+        let compiling = COMPILER_PIPELINE_ACTIVE
+            .try_with(|active| active.get())
+            .unwrap_or(false);
         let slot = COMPILER_WORKER_SLOT
             .try_with(|value| value.get())
             .unwrap_or(usize::MAX);
-        if slot >= MAX_COMPILER_WORKERS {
+        if !compiler_av_candidate(
+            record.ExceptionCode as u32,
+            record.ExceptionInformation[1],
+            compiling,
+            slot,
+        ) || record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
@@ -3816,6 +3832,23 @@ mod leave_out_tests {
 mod compiler_guard_tests {
     use super::parse_bad_keys;
     use std::collections::HashSet;
+
+    #[test]
+    fn compiler_guard_only_catches_low_address_avs_during_worker_compilation() {
+        use super::{
+            compiler_av_candidate, MAX_COMPILER_WORKERS, STATUS_ACCESS_VIOLATION,
+        };
+        assert!(compiler_av_candidate(STATUS_ACCESS_VIOLATION, 0x8, true, 0));
+        assert!(!compiler_av_candidate(STATUS_ACCESS_VIOLATION, 0x10000, true, 0));
+        assert!(!compiler_av_candidate(0xC0000006, 0x8, true, 0));
+        assert!(!compiler_av_candidate(STATUS_ACCESS_VIOLATION, 0x8, false, 0));
+        assert!(!compiler_av_candidate(
+            STATUS_ACCESS_VIOLATION,
+            0x8,
+            true,
+            MAX_COMPILER_WORKERS
+        ));
+    }
 
     #[test]
     fn warm_bad_entries_are_bound_to_the_driver_fingerprint() {
