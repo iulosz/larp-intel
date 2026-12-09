@@ -9635,9 +9635,13 @@ impl<'a> Lower<'a> {
         let r = &self.readers;
         // Start from only the selected descriptor words, then follow every phi
         // that merges one of those values.
-        let mut values: HashSet<Value> = inst.writes.iter().filter_map(|&(reg, value)| {
-            matches!(reg, Reg::S(n) if n >= first_register).then_some(value)
-        }).collect();
+        let mut values: HashSet<Value> = inst
+            .writes
+            .iter()
+            .filter_map(|&(reg, value)| {
+                matches!(reg, Reg::S(n) if n >= first_register).then_some(value)
+            })
+            .collect();
         let mut work: Vec<Value> = values.iter().copied().collect();
         while let Some(v) = work.pop() {
             for &phi in r.phis.get(&v).into_iter().flatten() {
