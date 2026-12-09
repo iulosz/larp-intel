@@ -2531,8 +2531,8 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Auto-enable only on Intel discrete GPUs. Explicit `1` is useful for
-/// testing the same low-address driver-compiler guard on another adapter;
+/// Auto-enable only on native Windows Intel discrete GPUs. Explicit `1` is
+/// useful for testing the same low-address driver-compiler guard on another adapter;
 /// `0` disables it.
 fn compiler_guard_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2840,8 +2840,11 @@ fn retire_crashed_worker(slot: usize) {
 
 /// The bad-pipeline file is ignored on disk when `LARP_WARM_BAD=0`.
 fn warm_bad_disabled() -> bool {
-    std::env::var_os("LARP_WARM_BAD")
-        .is_some_and(|value| value == std::ffi::OsStr::new("0"))
+    std::env::var("LARP_WARM_BAD").is_ok_and(|value| value.trim() == "0")
+}
+
+fn warm_bad_disabled_with(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "0")
 }
 
 fn parse_bad_keys(contents: &str, fingerprint: &str) -> HashSet<String> {
@@ -3848,6 +3851,14 @@ mod compiler_guard_tests {
             true,
             MAX_COMPILER_WORKERS
         ));
+    }
+
+    #[test]
+    fn warm_bad_disable_switch_trims_command_shell_whitespace() {
+        assert!(super::warm_bad_disabled_with(Some("0 ")));
+        assert!(super::warm_bad_disabled_with(Some(" 0")));
+        assert!(!super::warm_bad_disabled_with(Some("1")));
+        assert!(!super::warm_bad_disabled_with(None));
     }
 
     #[test]
