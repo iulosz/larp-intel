@@ -2536,14 +2536,18 @@ thread_local! {
 /// `0` disables it.
 fn compiler_guard_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD") {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        ),
-        Err(_) => !crate::host::on_wine()
-            && crate::host::host()
+    *ENABLED.get_or_init(|| {
+        if crate::host::on_wine() {
+            return false;
+        }
+        match std::env::var("LARP_COMPILER_GUARD") {
+            Ok(value) => matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            ),
+            Err(_) => crate::host::host()
                 .is_some_and(|host| host.adapter_profile.is_intel_discrete()),
+        }
     })
 }
 
