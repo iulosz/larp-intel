@@ -42,6 +42,7 @@ impl AdapterProfile {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn vendor(self) -> AdapterVendor {
         self.vendor
     }
@@ -69,7 +70,10 @@ impl AdapterProfile {
     }
 
     pub(crate) const fn is_intel_discrete(self) -> bool {
-        matches!(self.vendor, AdapterVendor::Intel) && self.dedicated_video_memory > 0
+        // DXGI can report a small dedicated segment for Intel integrated
+        // graphics. One GiB avoids auto-enabling the Arc backend on those.
+        matches!(self.vendor, AdapterVendor::Intel)
+            && self.dedicated_video_memory >= (1u64 << 30)
     }
 
     pub(crate) const fn is_amd(self) -> bool {
@@ -103,8 +107,8 @@ mod tests {
     }
 
     #[test]
-    fn does_not_classify_zero_memory_intel_adapter_as_discrete() {
-        let profile = AdapterProfile::from_parts(0x8086, 0x1234, 0);
+    fn does_not_classify_integrated_sized_intel_adapter_as_discrete() {
+        let profile = AdapterProfile::from_parts(0x8086, 0x1234, 128 << 20);
 
         assert_eq!(profile.vendor(), AdapterVendor::Intel);
         assert!(!profile.is_intel_discrete());
