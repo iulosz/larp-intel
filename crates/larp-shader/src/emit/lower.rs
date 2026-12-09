@@ -8749,6 +8749,10 @@ impl<'a> Lower<'a> {
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
             if count <= 4
+                // This fallback supplies only the pointer words. If the program also
+                // consumes descriptor dword 2 or 3 as data (for example a buffer's
+                // record count), use the measured host view instead of dropping that read.
+                && !self.read_as_numbers_from(site, inst, 2)
                 && let Some((lo, hi)) = self.view_address(site)
             {
                 for k in 0..count {
@@ -9612,11 +9616,28 @@ impl<'a> Lower<'a> {
     /// directly or through phis. A copy or a spill of them counts: what
     /// reads the copy is not followed.
     fn read_as_numbers(&self, site: Site, inst: &Inst) -> bool {
+        self.read_as_numbers_from(site, inst, 0)
+    }
+
+    /// Whether descriptor dwords from `first_dword` onward are read as numbers.
+    /// Used to distinguish a buffer's address words (0 and 1) from its measured
+    /// fields (record count and remaining descriptor data).
+    fn read_as_numbers_from(&self, site: Site, inst: &Inst, first_dword: u8) -> bool {
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code, .. }),
+            ..
+        } = inst.fields
+        else {
+            return false;
+        };
+        let first_register = code.saturating_add(first_dword);
         let p = self.x.p;
         let r = &self.readers;
-        // What the load writes, and every phi that merges one of those (the least set closed
-        // under that).
-        let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
+        // Start from only the selected descriptor words, then follow every phi
+        // that merges one of those values.
+        let mut values: HashSet<Value> = inst.writes.iter().filter_map(|&(reg, value)| {
+            matches!(reg, Reg::S(n) if n >= first_register).then_some(value)
+        }).collect();
         let mut work: Vec<Value> = values.iter().copied().collect();
         while let Some(v) = work.pop() {
             for &phi in r.phis.get(&v).into_iter().flatten() {
