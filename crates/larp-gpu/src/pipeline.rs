@@ -16,7 +16,7 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -137,6 +137,35 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
 }
 
+fn parse_shader_save_hashes(value: Option<&str>) -> Option<HashSet<String>> {
+    value.map(|value| {
+        value.split(',')
+            .filter_map(|entry| {
+                let entry = entry.trim();
+                let hash = entry.strip_prefix("0x")
+                    .or_else(|| entry.strip_prefix("0X"))
+                    .unwrap_or(entry);
+                (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .then(|| hash.to_ascii_lowercase())
+            })
+            .collect()
+    })
+}
+
+/// Optional hash allow-list for `LARP_SHADER_SAVE`. When absent, preserve the
+/// original behavior and save every shader; when present, save only these
+/// 16-digit shader hashes so diagnostics do not dump the title's entire catalog.
+fn selected_shader_saves() -> &'static Option<HashSet<String>> {
+    static SELECTED: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    SELECTED.get_or_init(|| parse_shader_save_hashes(std::env::var("LARP_SHADER_SAVE_HASHES").ok().as_deref()))
+}
+
+fn shader_save_selected(hash: &str) -> bool {
+    selected_shader_saves()
+        .as_ref()
+        .is_none_or(|selected| selected.contains(&hash.to_ascii_lowercase()))
+}
+
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -164,7 +193,9 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE")
+                    && shader_save_selected(&self.hash)
+                {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
@@ -1085,6 +1116,28 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod shader_save_tests {
+    use super::parse_shader_save_hashes;
+
+    #[test]
+    fn shader_save_hash_allow_list_is_optional_and_case_insensitive() {
+        assert!(parse_shader_save_hashes(None).is_none());
+        let selected = parse_shader_save_hashes(Some(
+            "0x96CCB14EF981FD85, b01f676aa32f74bc, invalid"
+        ))
+        .expect("an explicit allow-list");
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains("96ccb14ef981fd85"));
+        assert!(selected.contains("b01f676aa32f74bc"));
+    }
+
+    #[test]
+    fn an_explicit_empty_shader_save_allow_list_saves_none() {
+        assert!(parse_shader_save_hashes(Some(" , invalid ")).unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]

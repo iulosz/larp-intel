@@ -2428,19 +2428,28 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// The refusal of a descriptor load that no instruction uses.
+/// The first-pass refusal of a descriptor load that no instruction uses.
 pub(super) const ONLY_DATA: &str = "a descriptor read only as data";
+/// The measured retry could not safely reconstruct a buffer descriptor.
+pub(super) const ONLY_DATA_BUFFER: &str =
+    "a data-only buffer descriptor without matching resource metadata and a known stride";
+/// The measured retry found an eight-dword descriptor that is not an SRV.
+pub(super) const ONLY_DATA_IMAGE: &str =
+    "a data-only eight-dword descriptor that is not an SRV";
+/// The measured retry encountered a descriptor load width it cannot reconstruct.
+pub(super) const ONLY_DATA_SHAPE: &str =
+    "a data-only descriptor load with an unsupported width";
 
 thread_local! {
     /// See [`with_measured_descriptors`].
     static MEASURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` with eight-dword descriptor loads no instruction uses taken for 2D images
-/// whose size the program reads (Trexies/VIwork c62ce6f6, 5b18c7ed: the title's
-/// PS_PuddleDetect programs). Only for programs refused otherwise: a refused load is
-/// harmless where nothing needs its dwords, and those programs must keep translating as
-/// they did.
+/// Runs `f` with descriptor loads no instruction uses reconstructed from host view
+/// dimensions. Four-dword buffers require native metadata for their kind and stride;
+/// eight-dword images retain the conservative 2D fallback used by PS_PuddleDetect. Only
+/// for programs refused otherwise: a refused load is harmless where nothing needs its
+/// dwords, and those programs must keep translating as they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
     let was = MEASURED.replace(true);
     let r = f();
@@ -8740,6 +8749,10 @@ impl<'a> Lower<'a> {
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
             if count <= 4
+                // This fallback supplies only the pointer words. If the program also
+                // consumes descriptor dword 2 or 3 as data (for example a buffer's
+                // record count), use the measured host view instead of dropping that read.
+                && !self.read_as_numbers_from(site, inst, 2)
                 && let Some((lo, hi)) = self.view_address(site)
             {
                 for k in 0..count {
@@ -8757,20 +8770,39 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            // An image the program only measures (it reads the size bits of a descriptor
-            // nothing samples): eight dwords are an image descriptor, taken here as 2D. Only
-            // for programs refused otherwise ([`with_measured_descriptors`]).
-            // shortcut: a 3D or array image would report depth or layers 1.
+            // A descriptor the program only reads as numbers, never as a resource operand.
+            // Rebuild buffer descriptors from the host view's byte length and known stride;
+            // a four-dword descriptor is accepted only when the native resource table proves
+            // its kind and stride. Eight-dword images retain the existing 2D-only fallback:
+            // without a dimension-bearing use, treating a 3D/array/cube image as 2D is unsafe.
             let src = Source::Loaded {
                 load: site,
                 first: 0,
             };
             let used = self.used_kind(&src);
-            if !MEASURED.get() || count != 8 || used.is_some_and(|u| u.kind != ResourceType::Srv)
-            {
+            if !MEASURED.get() {
                 return Err(ONLY_DATA);
             }
-            (0, src, (2, 0x409), Some(2), false, used)
+            if count == 4 {
+                let measured_buffer = used.is_some_and(|u| {
+                    u.dwords == 4
+                        && u.stride > 0
+                        && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
+                });
+                if !measured_buffer {
+                    return Err(ONLY_DATA_BUFFER);
+                }
+                let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
+                let kind = if uav { 11 | 0x1000 } else { 11 };
+                (0, src, (kind, 0), None, uav, used)
+            } else if count == 8 {
+                if used.is_some_and(|u| u.kind != ResourceType::Srv) {
+                    return Err(ONLY_DATA_IMAGE);
+                }
+                (0, src, (2, 0x409), Some(2), false, used)
+            } else {
+                return Err(ONLY_DATA_SHAPE);
+            }
         };
         // Every descriptor load comes through here, and most only hand the
         // descriptor to the instructions that read through it. Nothing is
@@ -9584,11 +9616,31 @@ impl<'a> Lower<'a> {
     /// directly or through phis. A copy or a spill of them counts: what
     /// reads the copy is not followed.
     fn read_as_numbers(&self, site: Site, inst: &Inst) -> bool {
-        let p = self.x.p;
+        self.read_as_numbers_from(site, inst, 0)
+    }
+
+    /// Whether descriptor dwords from `first_dword` onward are read as numbers.
+    /// Used to distinguish a buffer's address words (0 and 1) from its measured
+    /// fields (record count and remaining descriptor data).
+    fn read_as_numbers_from(&self, site: Site, inst: &Inst, first_dword: u8) -> bool {
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code, .. }),
+            ..
+        } = inst.fields
+        else {
+            return false;
+        };
+        let first_register = code.saturating_add(first_dword);
         let r = &self.readers;
-        // What the load writes, and every phi that merges one of those (the least set closed
-        // under that).
-        let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
+        // Start from only the selected descriptor words, then follow every phi
+        // that merges one of those values.
+        let mut values: HashSet<Value> = inst
+            .writes
+            .iter()
+            .filter_map(|&(reg, value)| {
+                matches!(reg, Reg::S(n) if n >= first_register).then_some(value)
+            })
+            .collect();
         let mut work: Vec<Value> = values.iter().copied().collect();
         while let Some(v) = work.pop() {
             for &phi in r.phis.get(&v).into_iter().flatten() {
@@ -9599,13 +9651,16 @@ impl<'a> Lower<'a> {
         }
         let none = HashSet::new();
         let takes = r.taken.get(&site).unwrap_or(&none);
-        values.iter().flat_map(|v| r.insts.get(v).into_iter().flatten()).any(|&(b, i)| {
-            let at = &p.blocks[b].insts[i];
-            !takes.contains(&(b, i)) && {
-                let operands = crate::ir::operand_reads(p, at);
-                at.reads.iter().any(|r| values.contains(&r.1) && operands.contains(&r.0))
-            }
-        })
+        // Readers::insts is built from the IR SSA reads, so it already contains
+        // actual operands, including scalar SOPC comparisons. These selected
+        // values are SGPRs: the IR adds no implicit old-value reads for them.
+        // A non-descriptor reader therefore consumes the dword as data.
+        // Recomputing operand_reads here can lose valid scalar consumers and
+        // incorrectly choose the address-only fallback.
+        values
+            .iter()
+            .flat_map(|v| r.insts.get(v).into_iter().flatten())
+            .any(|&reader| !takes.contains(&reader))
     }
 
     /// The word of what `src` names is taken as a view's slot alone (a
@@ -15767,16 +15822,45 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
-        // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
-        // s4: UAV output table -> s[8:11]
-        // s6: SRV image table  -> s[16:23]
+        lower_descriptor_cs_with(
+            s_load_dwordx8(16, 6),
+            8,
+            0,
+            ResourceType::Srv,
+            Some(load),
+            body,
+        )
+    }
+
+    fn lower_data_only_buffer_cs(kind: ResourceType, stride: u32) -> super::Lowered {
+        lower_descriptor_cs_with(
+            s_load_dwordx4(16, 6),
+            4,
+            stride,
+            kind,
+            None,
+            &[s_cmp_eq_u32(18, 128), s_cbranch_scc0(1), vop1(0x001, 0, 256 + 1)],
+        )
+    }
+
+    fn lower_descriptor_cs_with(
+        resource_load: [u32; 2],
+        resource_dwords: u8,
+        resource_stride: u32,
+        resource_kind: ResourceType,
+        image_load: Option<[u32; 2]>,
+        body: &[u32],
+    ) -> super::Lowered {
+        // s0..s3: root constants; s4/s5: output table; s6/s7: measured resource table.
         let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
-        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        words.extend_from_slice(&resource_load);
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
+        if let Some(load) = image_load {
+            words.extend_from_slice(&load);
+        }
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
@@ -15823,12 +15907,12 @@ mod int_image_load_tests {
                     slot: 1,
                 },
                 UsedResource {
-                    kind: ResourceType::Srv,
+                    kind: resource_kind,
                     root: RootType::Table,
                     table_offset_dwords: 0,
                     lower_bound: 0,
-                    stride: 0,
-                    dwords: 8,
+                    stride: resource_stride,
+                    dwords: resource_dwords,
                     user_data: 6,
                     slot: 2,
                 },
@@ -15844,7 +15928,7 @@ mod int_image_load_tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
-        super::lower(&super::Parts {
+        let parts = super::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -15854,8 +15938,14 @@ mod int_image_load_tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
-        })
-        .expect("lower")
+        };
+        match super::lower(&parts) {
+            Err(crate::ShaderError::Unsupported { what, .. }) if what == super::ONLY_DATA => {
+                super::with_measured_descriptors(|| super::lower(&parts))
+                    .expect("measured descriptor fallback")
+            }
+            result => result.expect("lower"),
+        }
     }
 
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero
@@ -16251,6 +16341,26 @@ mod int_image_load_tests {
         // `and` more for the two of them.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
         assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+    }
+
+    #[test]
+    fn data_only_structured_srv_descriptor_uses_host_buffer_dimensions() {
+        let lowered = lower_data_only_buffer_cs(ResourceType::Srv, 4);
+        let names = dxil_names(&lowered.dxil);
+        assert!(
+            names.iter().any(|name| name.contains("getDimensions")),
+            "expected a buffer dimensions query, got {names:?}"
+        );
+    }
+
+    #[test]
+    fn data_only_structured_uav_descriptor_uses_host_buffer_dimensions() {
+        let lowered = lower_data_only_buffer_cs(ResourceType::Uav, 4);
+        let names = dxil_names(&lowered.dxil);
+        assert!(
+            names.iter().any(|name| name.contains("getDimensions")),
+            "expected a UAV buffer dimensions query, got {names:?}"
+        );
     }
 
     #[test]

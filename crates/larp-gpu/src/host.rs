@@ -122,6 +122,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// PCI identity and physical memory of the adapter backing this D3D12 device.
+    pub(crate) adapter_profile: crate::adapter::AdapterProfile,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3209,6 +3211,25 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let adapter_profile = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map(|d| {
+                crate::adapter::AdapterProfile::from_parts(
+                    d.VendorId,
+                    d.DeviceId,
+                    d.DedicatedVideoMemory as u64,
+                )
+            })
+            .unwrap_or_default();
+        tracing::info!(
+            vendor = adapter_profile.vendor_name(),
+            vendor_id = format_args!("{:#06x}", adapter_profile.vendor_id()),
+            device_id = format_args!("{:#06x}", adapter_profile.device_id()),
+            dedicated_vram_mb = adapter_profile.dedicated_video_memory() >> 20,
+            intel_discrete = adapter_profile.is_intel_discrete(),
+            "host adapter profile"
+        );
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
         larp_shader::emit::set_host_nvidia(
@@ -3241,6 +3262,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            adapter_profile,
         })
     }
 }
@@ -17716,18 +17738,12 @@ impl Host {
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+        self.adapter_profile.is_amd()
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+        self.adapter_profile.is_discrete_nvidia()
     }
 
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
