@@ -18,7 +18,9 @@ The B580 reproduction has the following signature:
 - Disabling shader replacements and byte-offset buffer views did not remove the IGC failure. The current run also confirmed that LARP_LEAVE_OUT can skip a matching pipeline, but excluding one shader does not make the rest of the Mesh pipeline workload safe.
 - The log separately reports logical title descriptor slots beyond the host view heap (count **1245184**, beginning after slot **606782**). This is a real correctness issue to investigate, but no current evidence proves it caused the IGC access violation.
 
-The same class of Intel compiler failure is already tracked upstream in [larpcity/larp#4106](https://github.com/larpcity/larp/issues/4106); the B580 report #4112 was folded into that cluster. Do not open a duplicate issue.
+The same failure class is tracked upstream in [larpcity/larp#4106](https://github.com/larpcity/larp/issues/4106) (B570); the B580 report [#4112](https://github.com/larpcity/larp/issues/4112) was closed as a duplicate of that cluster. The earlier B580 report [#2276](https://github.com/larpcity/larp/issues/2276) provides a narrower diagnosis: standalone Mesh PSOs compiled, but certain Mesh + Pixel pairs crashed during linkage/optimization inside IGC. That report also records that removing `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT` from the Mesh root signature and skipping the initial `emitIndices` did not avoid the crash. Do not open a duplicate issue.
+
+This evidence points to the native Mesh + Pixel PSO compiler path, not simply to Mesh Shader feature detection. The first long-term rendering milestone is therefore to execute the supported Mesh subset without asking Intel's driver to create a native Mesh + Pixel PSO. The compiler guard in this branch is temporary containment/diagnostics; it is not a rendering workaround and does not make a removed D3D12 device recoverable.
 
 ## Current code path
 
@@ -37,6 +39,13 @@ The translator currently has useful bounds for a compatibility implementation:
 - The title path does not export a primitive ID or cull flag from the mesh program.
 
 These constraints make a non-native Mesh execution path a plausible direction, but they are not proof that a compute expansion is already correct. Output signatures, per-primitive attributes, dispatch dimensions, visibility, and command-list ordering still need explicit handling and tests.
+
+## Known constraints from the existing Arc reports
+
+- The failure is not limited to a single Mesh shader hash. Earlier B580 reproductions list several Mesh + Pixel pairs; the current run failed on a further pair. Quarantining one pair therefore cannot be the final compatibility design.
+- Standalone Mesh PSOs and regular Vertex + Pixel PSOs can compile on the B580, while selected Mesh + Pixel pairs fail. The fallback must preserve the complete pixel-stage interface and state while avoiding the driver's native Mesh/Pixel linkage path.
+- A proposed global bit-47 mask for descriptor and indirect addresses was challenged in the upstream review because a high bit in a 64-bit GPU VA does not by itself prove that the address is invalid. Do not reintroduce global VA masking without DRED evidence identifying the invalid address/resource and a narrowly scoped rule.
+- The current branch's compiler guard is intentionally scoped to native Windows Intel discrete adapters. It catches only low-address AVs while a pipeline worker is making a pipeline. The B570 report's `0xC0000409` fast-fail signature is not covered by this AV guard; the durable fix must avoid the failing PSO/compiler path rather than rely on exception recovery.
 
 ## Target architecture
 
