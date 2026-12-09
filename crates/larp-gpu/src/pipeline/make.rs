@@ -2840,7 +2840,7 @@ fn retire_crashed_worker(slot: usize) {
 
 /// The bad-pipeline file is ignored on disk when `LARP_WARM_BAD=0`.
 fn warm_bad_disabled() -> bool {
-    std::env::var("LARP_WARM_BAD").is_ok_and(|value| value.trim() == "0")
+    warm_bad_disabled_with(std::env::var("LARP_WARM_BAD").ok().as_deref())
 }
 
 fn warm_bad_disabled_with(value: Option<&str>) -> bool {
