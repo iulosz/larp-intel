@@ -151,7 +151,7 @@ impl Pending {
             tracing::warn!(
                 pipeline = %self.key,
                 shaders = ?self.shaders,
-                "pipeline: not made, its driver compiler key is in warm-bad.txt (LARP_WARM_BAD=0 ignores the list)"
+                "pipeline: not made, its driver compiler key is in warm-bad.txt (remove the file and restart to retry)"
             );
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
@@ -2838,15 +2838,6 @@ fn retire_crashed_worker(slot: usize) {
     }
 }
 
-/// The bad-pipeline file is ignored on disk when `LARP_WARM_BAD=0`.
-fn warm_bad_disabled() -> bool {
-    warm_bad_disabled_with(std::env::var("LARP_WARM_BAD").ok().as_deref())
-}
-
-fn warm_bad_disabled_with(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "0")
-}
-
 fn parse_bad_keys(contents: &str, fingerprint: &str) -> HashSet<String> {
     let mut keys = HashSet::new();
     for line in contents.lines() {
@@ -2875,9 +2866,6 @@ fn parse_bad_keys(contents: &str, fingerprint: &str) -> HashSet<String> {
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     let mut stored = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = stored.get_or_insert_with(|| {
-        if warm_bad_disabled() {
-            return HashSet::new();
-        }
         let contents = super::blobs::dir()
             .and_then(|directory| std::fs::read_to_string(directory.join(WARM_BAD_FILE)).ok())
             .unwrap_or_default();
@@ -3851,14 +3839,6 @@ mod compiler_guard_tests {
             true,
             MAX_COMPILER_WORKERS
         ));
-    }
-
-    #[test]
-    fn warm_bad_disable_switch_trims_command_shell_whitespace() {
-        assert!(super::warm_bad_disabled_with(Some("0 ")));
-        assert!(super::warm_bad_disabled_with(Some(" 0")));
-        assert!(!super::warm_bad_disabled_with(Some("1")));
-        assert!(!super::warm_bad_disabled_with(None));
     }
 
     #[test]
