@@ -3213,7 +3213,7 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         let adapter_profile = adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1().ok() })
+            .and_then(|a| a.GetDesc1().ok())
             .map(|d| {
                 crate::adapter::AdapterProfile::from_parts(
                     d.VendorId,
