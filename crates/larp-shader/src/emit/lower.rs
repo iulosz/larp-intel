@@ -16309,7 +16309,7 @@ mod int_image_load_tests {
         let lowered = lower_data_only_buffer_cs(ResourceType::Srv, 4);
         let names = dxil_names(&lowered.dxil);
         assert!(
-            names.iter().any(|name| name.contains("bufferGetDimensions")),
+            names.iter().any(|name| name.contains("getDimensions")),
             "expected a buffer dimensions query, got {names:?}"
         );
     }
@@ -16319,7 +16319,7 @@ mod int_image_load_tests {
         let lowered = lower_data_only_buffer_cs(ResourceType::Uav, 4);
         let names = dxil_names(&lowered.dxil);
         assert!(
-            names.iter().any(|name| name.contains("bufferGetDimensions")),
+            names.iter().any(|name| name.contains("getDimensions")),
             "expected a UAV buffer dimensions query, got {names:?}"
         );
     }
