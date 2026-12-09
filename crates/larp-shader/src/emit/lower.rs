@@ -15839,7 +15839,7 @@ mod int_image_load_tests {
             stride,
             kind,
             None,
-            &[s_cmp_eq_u32(18, 128)],
+            &[s_cmp_eq_u32(18, 128), s_cbranch_scc0(1), vop1(0x001, 0, 256 + 1)],
         )
     }
 
