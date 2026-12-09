@@ -2073,6 +2073,7 @@ fn spawn_worker(i: usize, steady: usize) -> bool {
     if let Some(stack) = worker_stack() {
         builder = builder.stack_size(stack);
     }
+    WORKERS.fetch_add(1, Ordering::Relaxed);
     let spawned = builder.spawn(move || {
         register_worker(i);
         // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
@@ -2123,10 +2124,10 @@ fn spawn_worker(i: usize, steady: usize) -> bool {
         }
     });
     if let Err(e) = spawned {
+        WORKERS.fetch_sub(1, Ordering::Relaxed);
         tracing::warn!(worker = i, error = %e, "host pipeline workers: one not started");
         false
     } else {
-        WORKERS.fetch_add(1, Ordering::Relaxed);
         true
     }
 }
@@ -2540,8 +2541,9 @@ fn compiler_guard_enabled() -> bool {
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "on" | "true" | "yes"
         ),
-        Err(_) => crate::host::host()
-            .is_some_and(|host| host.adapter_profile.is_intel_discrete()),
+        Err(_) => !crate::host::on_wine()
+            && crate::host::host()
+                .is_some_and(|host| host.adapter_profile.is_intel_discrete()),
     })
 }
 
@@ -2591,7 +2593,7 @@ fn guard_start(steady_workers: usize) {
 
     if !compiler_guard_enabled() {
         tracing::info!(
-            "pipeline compiler guard: off (not an Intel discrete adapter, or LARP_COMPILER_GUARD=0)"
+            "pipeline compiler guard: off (not native Windows Intel Arc, or LARP_COMPILER_GUARD=0)"
         );
         return;
     }
