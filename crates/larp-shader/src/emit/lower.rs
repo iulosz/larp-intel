@@ -9631,7 +9631,6 @@ impl<'a> Lower<'a> {
             return false;
         };
         let first_register = code.saturating_add(first_dword);
-        let p = self.x.p;
         let r = &self.readers;
         // Start from only the selected descriptor words, then follow every phi
         // that merges one of those values.
@@ -9652,13 +9651,16 @@ impl<'a> Lower<'a> {
         }
         let none = HashSet::new();
         let takes = r.taken.get(&site).unwrap_or(&none);
-        values.iter().flat_map(|v| r.insts.get(v).into_iter().flatten()).any(|&(b, i)| {
-            let at = &p.blocks[b].insts[i];
-            !takes.contains(&(b, i)) && {
-                let operands = crate::ir::operand_reads(p, at);
-                at.reads.iter().any(|r| values.contains(&r.1) && operands.contains(&r.0))
-            }
-        })
+        // Readers::insts is built from the IR SSA reads, so it already contains
+        // actual operands, including scalar SOPC comparisons. These selected
+        // values are SGPRs: the IR adds no implicit old-value reads for them.
+        // A non-descriptor reader therefore consumes the dword as data.
+        // Recomputing operand_reads here can lose valid scalar consumers and
+        // incorrectly choose the address-only fallback.
+        values
+            .iter()
+            .flat_map(|v| r.insts.get(v).into_iter().flatten())
+            .any(|&reader| !takes.contains(&reader))
     }
 
     /// The word of what `src` names is taken as a view's slot alone (a
