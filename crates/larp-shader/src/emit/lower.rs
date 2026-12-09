@@ -2428,8 +2428,17 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// The refusal of a descriptor load that no instruction uses.
+/// The first-pass refusal of a descriptor load that no instruction uses.
 pub(super) const ONLY_DATA: &str = "a descriptor read only as data";
+/// The measured retry could not safely reconstruct a buffer descriptor.
+pub(super) const ONLY_DATA_BUFFER: &str =
+    "a data-only buffer descriptor without matching resource metadata and a known stride";
+/// The measured retry could not prove that an eight-dword descriptor is a supported 2D SRV.
+pub(super) const ONLY_DATA_IMAGE: &str =
+    "a data-only image descriptor without a proven 2D SRV shape";
+/// The measured retry encountered a descriptor load width it cannot reconstruct.
+pub(super) const ONLY_DATA_SHAPE: &str =
+    "a data-only descriptor load with an unsupported width";
 
 thread_local! {
     /// See [`with_measured_descriptors`].
@@ -8770,22 +8779,25 @@ impl<'a> Lower<'a> {
             if !MEASURED.get() {
                 return Err(ONLY_DATA);
             }
-            let measured_buffer = count == 4
-                && used.is_some_and(|u| {
+            if count == 4 {
+                let measured_buffer = used.is_some_and(|u| {
                     u.dwords == 4
                         && u.stride > 0
                         && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
                 });
-            if measured_buffer {
+                if !measured_buffer {
+                    return Err(ONLY_DATA_BUFFER);
+                }
                 let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
                 let kind = if uav { 11 | 0x1000 } else { 11 };
                 (0, src, (kind, 0), None, uav, used)
-            } else if count == 8
-                && used.is_none_or(|u| u.kind == ResourceType::Srv && u.dwords == 8)
-            {
+            } else if count == 8 {
+                if used.is_some_and(|u| u.kind != ResourceType::Srv || u.dwords != 8) {
+                    return Err(ONLY_DATA_IMAGE);
+                }
                 (0, src, (2, 0x409), Some(2), false, used)
             } else {
-                return Err(ONLY_DATA);
+                return Err(ONLY_DATA_SHAPE);
             }
         };
         // Every descriptor load comes through here, and most only hand the
