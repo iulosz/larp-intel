@@ -146,7 +146,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        if is_bad_key(&self.key) {
+        if compiler_guard_enabled() && is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 pipeline = %self.key,
