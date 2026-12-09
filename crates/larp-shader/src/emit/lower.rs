@@ -2433,9 +2433,9 @@ pub(super) const ONLY_DATA: &str = "a descriptor read only as data";
 /// The measured retry could not safely reconstruct a buffer descriptor.
 pub(super) const ONLY_DATA_BUFFER: &str =
     "a data-only buffer descriptor without matching resource metadata and a known stride";
-/// The measured retry could not prove that an eight-dword descriptor is a supported 2D SRV.
+/// The measured retry found an eight-dword descriptor that is not an SRV.
 pub(super) const ONLY_DATA_IMAGE: &str =
-    "a data-only image descriptor without a proven 2D SRV shape";
+    "a data-only eight-dword descriptor that is not an SRV";
 /// The measured retry encountered a descriptor load width it cannot reconstruct.
 pub(super) const ONLY_DATA_SHAPE: &str =
     "a data-only descriptor load with an unsupported width";
@@ -8792,7 +8792,7 @@ impl<'a> Lower<'a> {
                 let kind = if uav { 11 | 0x1000 } else { 11 };
                 (0, src, (kind, 0), None, uav, used)
             } else if count == 8 {
-                if used.is_some_and(|u| u.kind != ResourceType::Srv || u.dwords != 8) {
+                if used.is_some_and(|u| u.kind != ResourceType::Srv) {
                     return Err(ONLY_DATA_IMAGE);
                 }
                 (0, src, (2, 0x409), Some(2), false, used)
