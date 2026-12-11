@@ -439,6 +439,26 @@ mod sampler {
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
+
+        // Show the layer's allocations in system memory separately from VRAM.
+        // This is the host-side account by pool, not the process's total Commit:
+        // other runtime, driver and title allocations may not be represented here.
+        let pc_total = a.total(Place::Pc);
+        if pc_total >= ROW_LEAST {
+            rows.push(line("RAM (pools PC)", size(pc_total), Tone::Value));
+            let mut pc_parts = a.largest(Place::Pc);
+            let small: u64 = pc_parts.iter().filter(|(_, bytes)| *bytes < ROW_LEAST).map(|(_, bytes)| *bytes).sum();
+            pc_parts.retain(|(_, bytes)| *bytes >= ROW_LEAST);
+            for (pool, bytes) in pc_parts {
+                rows.push(line(pool.name(), size(bytes), Tone::Rgb(colour(pool))));
+            }
+            if a.free[Place::Pc as usize] > 0 {
+                rows.push(line("Heaps PC livres", size(a.free[Place::Pc as usize]), Tone::Dim));
+            }
+            if small > 0 {
+                rows.push(line("Pools PC menores", size(small), Tone::Dim));
+            }
+        }
     }
 
     impl Sampler {
