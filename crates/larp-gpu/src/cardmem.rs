@@ -281,12 +281,11 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
-/// Whether the small host copies are packed into heaps they share
-/// (`crate::copyheaps`): on an AMD card whose budget is under
-/// [`SHARE_UNDER`], on Windows ([`packs_on`]), where a committed buffer of
-/// 64 KiB takes 256 KiB. Packing saves memory and nothing else, so other
-/// cards make each copy committed. `LARP_PACK_COPIES=1` or `0` says it for
-/// the run, whatever the card.
+/// Whether small host copies are packed into shared heaps
+/// (`crate::copyheaps`): by default on Intel adapters on Windows, and on
+/// AMD adapters whose budget is under [`SHARE_UNDER`]. A committed buffer
+/// of 64 KiB can take 256 KiB; packing reduces that allocation overhead.
+/// `LARP_PACK_COPIES=1` or `0` overrides the default for any adapter.
 pub(crate) fn pack_copies() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
@@ -301,18 +300,23 @@ pub(crate) fn pack_copies() -> bool {
         Some(&pack) => pack,
         None => figures().is_some_and(|f| {
             *BY_CARD.get_or_init(|| {
-                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
+                packs_on(
+                    crate::host::host().is_some_and(|h| h.is_amd()),
+                    crate::host::is_intel(),
+                    crate::host::on_wine(),
+                    f.budget,
+                )
             })
         }),
     })
 }
 
-/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
-/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
-/// vkd3d-proton, whose small committed buffers were not measured, so there
-/// each copy stays committed (`LARP_PACK_COPIES=1` still packs them).
-fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
-    amd && !wine && budget < SHARE_UNDER
+/// [`pack_copies`]' default policy: Intel adapters on Windows, or AMD
+/// adapters with a budget under [`SHARE_UNDER`]. Under Wine the calls go
+/// to vkd3d-proton, whose small committed buffers were not measured, so
+/// copies stay committed by default (`LARP_PACK_COPIES=1` still packs them).
+fn packs_on(amd: bool, intel: bool, wine: bool, budget: u64) -> bool {
+    !wine && (intel || (amd && budget < SHARE_UNDER))
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -404,25 +408,26 @@ mod tests {
     use super::packs_on;
 
     #[test]
-    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+    fn copies_are_packed_by_default_on_intel_and_small_budget_amd() {
         let gb = |n: u64| n << 30;
-        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
-        assert!(packs_on(true, false, gb(6) + (512 << 20)));
-        assert!(packs_on(true, false, gb(10) - 1));
-        // A larger AMD card, and any other vendor's: as before.
-        assert!(!packs_on(true, false, gb(10)));
-        assert!(!packs_on(true, false, gb(15)));
-        assert!(!packs_on(false, false, gb(6)));
-        assert!(!packs_on(false, false, gb(23)));
+        // Intel Arc on Windows packs regardless of its video-memory budget.
+        assert!(packs_on(false, true, false, gb(11)));
+        assert!(packs_on(false, true, false, gb(16)));
+        // AMD keeps its existing under-10-GiB budget rule.
+        assert!(packs_on(true, false, false, gb(6) + (512 << 20)));
+        assert!(packs_on(true, false, false, gb(10) - 1));
+        assert!(!packs_on(true, false, false, gb(10)));
+        assert!(!packs_on(true, false, false, gb(15)));
+        // NVIDIA and other vendors retain their previous default.
+        assert!(!packs_on(false, false, false, gb(6)));
+        assert!(!packs_on(false, false, false, gb(23)));
     }
 
     #[test]
     fn copies_are_not_packed_by_default_under_wine() {
         let gb = |n: u64| n << 30;
-        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
-        // as before.
-        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
-        assert!(!packs_on(true, true, gb(10) - 1));
-        assert!(!packs_on(false, true, gb(6)));
+        assert!(!packs_on(true, false, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, false, true, gb(10) - 1));
+        assert!(!packs_on(false, true, true, gb(6)));
     }
 }

@@ -1247,22 +1247,26 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
-/// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// (`LARP_HOST_RAM_FLOOR_MB`; default 2,048 on systems with at most 16 GiB
+/// installed RAM, otherwise 768; `0` turns the gate off).
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| {
+        let low_ram = crate::hwinfo::total_ram_bytes().is_some_and(crate::hwinfo::at_most_16_gib);
+        host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref(), low_ram)
+    })
 }
 
-/// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
-/// (default 768, junk reads as the default).
-fn host_ram_floor_from(value: Option<&str>) -> u64 {
+/// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to.
+/// An explicit value wins; otherwise low-RAM systems use a 2 GiB floor.
+fn host_ram_floor_from(value: Option<&str>, low_ram: bool) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(768)
+        .unwrap_or(if low_ram { 2048 } else { 768 })
         .min(1 << 26)
 }
 
@@ -1287,10 +1291,12 @@ mod host_ram_floor_tests {
 
     #[test]
     fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
-        assert_eq!(host_ram_floor_from(None), 768);
-        assert_eq!(host_ram_floor_from(Some("512")), 512);
-        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
-        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+        assert_eq!(host_ram_floor_from(None, false), 768);
+        assert_eq!(host_ram_floor_from(None, true), 2048);
+        assert_eq!(host_ram_floor_from(Some("512"), true), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 "), true), 0);
+        assert_eq!(host_ram_floor_from(Some("soon"), false), 768);
+        assert_eq!(host_ram_floor_from(Some("soon"), true), 2048);
     }
 
     #[test]

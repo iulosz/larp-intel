@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE, UnmapViewOfFile2,
+    VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -69,8 +69,8 @@ fn record_reservation(base: usize, size: usize) {
 }
 
 /// Whether reservations are recorded and their releases watched: only when
-/// the title is told its own memory (`LARP_TITLE_MEMORY=title`), so the
-/// default path takes no lock and no hook. Always in this crate's tests.
+/// `report_title_memory` selects title-owned reporting, so the process-default
+/// path takes no lock and no hook. Always in this crate's tests.
 fn tracking() -> bool {
     cfg!(test) || report_title_memory()
 }
@@ -224,15 +224,17 @@ fn title_used() -> Option<usize> {
 }
 
 /// `LARP_TITLE_MEMORY=title`: tell the title its own memory as what it uses
-/// ([`title_used`]). Otherwise (`process`, the default) all the process has
-/// committed, as before.
+/// ([`title_used`]). When unset, systems with at most 16 GiB of installed
+/// RAM default to `title`; other systems retain the `process` default.
+/// Explicit `title` and `process` values always win.
 pub(crate) fn report_title_memory() -> bool {
     static TITLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TITLE.get_or_init(|| {
         let value = std::env::var("LARP_TITLE_MEMORY").ok();
-        let title = title_mode(value.as_deref()).unwrap_or_else(|| {
-            tracing::warn!(value = ?value, "LARP_TITLE_MEMORY is neither `title` nor `process`: taken as `process`");
-            false
+        let low_ram = larp_gpu::hwinfo::total_ram_bytes().is_some_and(larp_gpu::hwinfo::at_most_16_gib);
+        let title = title_mode(value.as_deref(), low_ram).unwrap_or_else(|| {
+            tracing::warn!(value = ?value, "LARP_TITLE_MEMORY is neither `title` nor `process`: using the system's default");
+            low_ram
         });
         tracing::info!(title, "title memory: what the title is told it uses (LARP_TITLE_MEMORY=title|process)");
         title
@@ -240,10 +242,12 @@ pub(crate) fn report_title_memory() -> bool {
 }
 
 /// What a value of `LARP_TITLE_MEMORY` asks: `Some(true)` for `title`,
-/// `Some(false)` for `process` or none, `None` for anything else.
-fn title_mode(value: Option<&str>) -> Option<bool> {
+/// `Some(false)` for `process` or an empty value, and the low-RAM default
+/// for an unset value; `None` means an unrecognized value.
+fn title_mode(value: Option<&str>, low_ram: bool) -> Option<bool> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "process") => Some(false),
+        None => Some(low_ram),
+        Some("" | "process") => Some(false),
         Some("title") => Some(true),
         Some(_) => None,
     }
@@ -716,12 +720,11 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// A section, and which of its pages are committed (a bit each, in order;
-/// `commit`; all of them from the start in a section committed whole): once
-/// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
+/// A pagefile-backed section, and a bitmap of its 64 KiB pages committed
+/// by `commit` when mapped. A page committed through any view is committed
+/// for all its views. Then its bytes, which places hold a page, and whether
+/// it is the alias pool's ([`alias_pool_pages`]): alias-pool views stay
+/// reserved and are committed only by the access-fault handler.
 struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
@@ -762,10 +765,9 @@ pub fn alias_pool_pages(count: usize) {
         //   view of physical pages (a reserved page of a mapped view made
         //   by another library in the process is committed as well, and
         //   warned of below as the pool's: the address it names tells);
-        // - a section committed whole has no reserved page;
-        // - a section made reserved because it could not be committed whole
-        //   has every page of a view committed (`commit`) before the change
-        //   that maps it ends, or the view is taken away again;
+        // - ordinary physical-page sections are always made reserved;
+        //   every page of a mapped view is committed by `commit` before the
+        //   mapping change ends, or the view is taken away again;
         // - during a change, a fault inside it is waited out by
         //   `larp_gpu::title_memory_remapping`'s handler, which is registered
         //   after this one (at the first change; this one before the title
@@ -1017,12 +1019,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // Reserve the pagefile-backed section without charging its full size
+    // to the Windows commit limit. The existing bitmap-tracked `commit`
+    // path commits only pages when XMemMapPhysicalPages maps them. This
+    // applies to every physical-page allocation, not only the alias pool.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1037,17 +1037,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
-        handle = make(SEC_RESERVE);
-    }
+    let handle = make(SEC_RESERVE);
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
@@ -1060,8 +1050,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
+    // Every physical-page section starts reserved; `commit` sets bits only after
+    // Windows successfully commits the corresponding mapped page range.
+    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
@@ -2026,11 +2017,13 @@ mod tests {
     /// `LARP_TITLE_MEMORY` and what the title is told.
     #[test]
     fn the_title_is_told_its_own_memory_only_when_asked_and_known() {
-        assert_eq!(title_mode(None), Some(false));
-        assert_eq!(title_mode(Some("process")), Some(false));
-        assert_eq!(title_mode(Some(" Title ")), Some(true));
+        assert_eq!(title_mode(None, false), Some(false));
+        assert_eq!(title_mode(None, true), Some(true));
+        assert_eq!(title_mode(Some("process"), true), Some(false));
+        assert_eq!(title_mode(Some(" Title "), false), Some(true));
+        assert_eq!(title_mode(Some(""), true), Some(false));
         for unknown in ["1", "on", "titel"] {
-            assert_eq!(title_mode(Some(unknown)), None, "{unknown}");
+            assert_eq!(title_mode(Some(unknown), true), None, "{unknown}");
         }
         assert_eq!(told(Some(5), 9, true), 5);
         assert_eq!(told(Some(5), 9, false), 9);
@@ -2080,6 +2073,25 @@ mod tests {
         // Without one made since, the released one is forgotten.
         forget_walked_out(&[(base, second)], &walked);
         assert!(!reservations().contains_key(&base));
+    }
+
+    /// Every physical-page allocation starts with an uncommitted bitmap;
+    /// `XMemMapPhysicalPages` commits mapped ranges through `commit`.
+    #[test]
+    fn physical_page_sections_start_with_no_committed_pages() {
+        let mut count = 3usize;
+        let mut pages = [0usize; 3];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let section = {
+            let physical = physical();
+            physical.pages.get(&pages[0]).expect("allocated page").section.clone()
+        };
+        assert!(
+            section.1.iter().all(|bits| bits.load(Ordering::Acquire) == 0),
+            "no page may be marked committed at allocation time"
+        );
+        drop(section);
+        assert_eq!(XMemFreePhysicalPages(count, pages.as_ptr()), 1);
     }
 
     /// Physical pages count from their allocation to their release, a page

@@ -242,9 +242,20 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+fn low_ram_system() -> bool {
+    static LOW_RAM: OnceLock<bool> = OnceLock::new();
+    *LOW_RAM.get_or_init(|| {
+        larp_gpu::hwinfo::total_ram_bytes().is_some_and(larp_gpu::hwinfo::at_most_16_gib)
+    })
+}
+
+fn staging_size(requested: u64, explicit: Option<u64>, low_ram: bool) -> u64 {
+    explicit.unwrap_or_else(|| if low_ram { requested.min(16 << 20) } else { requested })
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = staging_size(u64::from(size), staging_override(), low_ram_system());
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -555,7 +566,7 @@ fn total_ram_gib() -> Option<u64> {
 ///
 /// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
 /// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
+/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB, capped to 16 MiB by default at <=16 GiB system RAM
 /// default, plus per-worker decode allocations and thread stacks). Bounding
 /// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
@@ -593,7 +604,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_size(STAGING, staging_override(), low_ram_system()),
                     starved: false,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
@@ -2413,5 +2424,20 @@ mod queue_tests {
 
         assert_eq!(release::<File>(file), 0);
         std::fs::remove_file(&path).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod low_ram_staging_tests {
+    use super::staging_size;
+
+    #[test]
+    fn low_ram_caps_the_default_staging_size_but_not_explicit_overrides() {
+        assert_eq!(staging_size(32 << 20, None, true), 16 << 20);
+        assert_eq!(staging_size(8 << 20, None, true), 8 << 20);
+        assert_eq!(staging_size(32 << 20, None, false), 32 << 20);
+        assert_eq!(staging_size(32 << 20, Some(64 << 20), true), 64 << 20);
+        assert_eq!(staging_size(32 << 20, Some(16 << 20), false), 16 << 20);
     }
 }

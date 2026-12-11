@@ -92,14 +92,25 @@ pub const fn windows_of(build: u32) -> Os {
     if build >= 22000 { Os::Windows11 } else { Os::Windows10 }
 }
 
+/// Total installed physical RAM in bytes, or `None` when Windows cannot report it.
 #[cfg(windows)]
-fn ram_bytes() -> u64 {
+pub fn total_ram_bytes() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: a zeroed MEMORYSTATUSEX with its length set, as the call asks.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: `m` lives through the call.
-    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullTotalPhys > 0).then_some(m.ullTotalPhys)
+}
+
+#[cfg(not(windows))]
+pub fn total_ram_bytes() -> Option<u64> {
+    None
+}
+
+/// Whether a reported physical-RAM size is at most 16 GiB.
+pub const fn at_most_16_gib(bytes: u64) -> bool {
+    bytes <= (16u64 << 30)
 }
 
 #[cfg(windows)]
@@ -212,7 +223,7 @@ pub fn detect() -> Hardware {
         gpu,
         vendor,
         vram_mb,
-        ram_gb: ram_gb_of(ram_bytes()),
+        ram_gb: total_ram_bytes().map_or(0, ram_gb_of),
         threads: std::thread::available_parallelism().map_or(0, |n| n.get() as u32),
         os: os(),
         display,
@@ -270,5 +281,19 @@ mod tests {
         if !h.gpu.is_empty() {
             assert!(!h.gpu.contains('\0'));
         }
+    }
+}
+
+
+#[cfg(test)]
+mod low_ram_threshold_tests {
+    use super::at_most_16_gib;
+
+    #[test]
+    fn low_ram_threshold_includes_sixteen_gib_and_excludes_more() {
+        assert!(at_most_16_gib(15u64 << 30));
+        assert!(at_most_16_gib(16u64 << 30));
+        assert!(!at_most_16_gib((16u64 << 30) + 1));
+        assert!(!at_most_16_gib(32u64 << 30));
     }
 }

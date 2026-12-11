@@ -1752,13 +1752,18 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     }
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+/// `LARP_KEPT_MIPS_MB=<n>`: an optional override in MiB; <=16 GiB systems default to 128 MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(bytes) = cap {
+        let value = std::env::var("LARP_KEPT_MIPS_MB").ok();
+        let low_ram = crate::hwinfo::total_ram_bytes().is_some_and(crate::hwinfo::at_most_16_gib);
+        let explicit = parse_kept_cap(value.as_deref());
+        let cap = kept_cap_for(value.as_deref(), low_ram);
+        if let Some(bytes) = explicit {
             tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+        } else if let Some(bytes) = cap {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: low-RAM default ceiling (system RAM <= 16 GiB)");
         }
         cap
     })
@@ -1769,9 +1774,13 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     Some(mb.min(1 << 20) << 20)
 }
 
+fn kept_cap_for(value: Option<&str>, low_ram: bool) -> Option<u64> {
+    parse_kept_cap(value).or_else(|| low_ram.then_some(128 << 20))
+}
+
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_cap_for, kept_limit, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1788,6 +1797,16 @@ mod kept_cap_tests {
         // LARP_KEPT_MIPS_MB still takes precedence (#2470 item 7).
         assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
         assert_eq!(kept_limit(None, Some(0)), 0);
+    }
+
+    #[test]
+    fn low_ram_gets_a_128_mib_default_but_explicit_values_win() {
+        assert_eq!(kept_cap_for(None, true), Some(128 << 20));
+        assert_eq!(kept_cap_for(Some(""), true), Some(128 << 20));
+        assert_eq!(kept_cap_for(Some("invalid"), true), Some(128 << 20));
+        assert_eq!(kept_cap_for(None, false), None);
+        assert_eq!(kept_cap_for(Some("256"), true), Some(256 << 20));
+        assert_eq!(kept_cap_for(Some("0"), true), Some(0));
     }
 
     #[test]
