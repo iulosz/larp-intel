@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, amd-test, linux-test]
   pull_request:
@@ -17,6 +18,7 @@ permissions:
 
 jobs:
   hygiene:
+    if: github.event_name != 'workflow_dispatch'
     name: Hygiene, LF Scripts & Binary Guard
     runs-on: ubuntu-latest
     steps:
@@ -167,14 +169,33 @@ jobs:
         run: cargo test -p larp-shader --features diagnostics
 
       - name: Build release binary
-        if: steps.filter.outputs.code_changed == 'true'
+        if: steps.filter.outputs.code_changed == 'true' && github.base_ref != 'main' && github.ref != 'refs/heads/main' && github.event_name != 'merge_group'
         run: cargo build --release -p larp
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
-        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+        if: github.event_name == 'pull_request' && github.base_ref != 'main' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
         uses: actions/upload-artifact@v4
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  windows-release-manual:
+    name: Windows release (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --locked --release -p larp
+      - name: Upload manual Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-windows-manual-${{ github.sha }}
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
