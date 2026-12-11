@@ -720,6 +720,24 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// Keep fault-committed physical-page sections independently releasable.
+/// A SEC_RESERVE page, once committed, cannot be decommitted with
+/// VirtualFree; its commit charge is released when the section is closed.
+/// Smaller sections prevent one long-lived page from pinning every page
+/// that was allocated in the same large XMemAllocatePhysicalPages call.
+const LOW_RAM_SECTION_BYTES: usize = 64 << 20;
+const LOW_RAM_SECTION_PAGES: usize = LOW_RAM_SECTION_BYTES / PAGE;
+
+/// Number of pages in the next physical-page section. Sections that use
+/// first-access commits are split; the eager-commit path remains one section.
+fn next_physical_section_pages(remaining: usize, fault_commit: bool) -> usize {
+    if fault_commit {
+        remaining.min(LOW_RAM_SECTION_PAGES)
+    } else {
+        remaining
+    }
+}
+
 /// A pagefile-backed section, a bitmap of its committed 64 KiB pages, its
 /// size and places, and whether its pages are committed by the access-fault
 /// handler. The alias pool always uses fault-time commits; on systems with
@@ -1040,47 +1058,73 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // to the Windows commit limit. The existing bitmap-tracked `commit`
     // path commits only pages when XMemMapPhysicalPages maps them. This
     // applies to every physical-page allocation, not only the alias pool.
-    let make = |kind| {
+    let alias_pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let low_ram = low_ram_system();
+    let fault_commit = commit_physical_pages_on_fault(alias_pool, low_ram);
+    let make = |section_size: usize, kind| {
         // SAFETY: plain section creation.
         unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 std::ptr::null(),
                 PAGE_READWRITE | kind,
-                (size as u64 >> 32) as u32,
-                size as u32,
+                (section_size as u64 >> 32) as u32,
+                section_size as u32,
                 std::ptr::null(),
             )
         }
     };
-    let alias_pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let fault_commit = commit_physical_pages_on_fault(alias_pool, low_ram_system());
-    let handle = make(SEC_RESERVE);
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+
+    // SEC_RESERVE cannot decommit pages individually after first access.
+    // Split fault-committed allocations so a released subset can drop its
+    // own section instead of remaining charged until the entire allocation
+    // is freed. All sections are created before publishing any page number:
+    // failure keeps the API's all-or-nothing allocation behavior.
+    let mut sections: Vec<(usize, Arc<Section>)> = Vec::new();
+    let mut section_start = 0usize;
+    while section_start < n {
+        let section_pages = next_physical_section_pages(n - section_start, fault_commit);
+        let section_size = section_pages * PAGE;
+        let handle = make(section_size, SEC_RESERVE);
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, section_start, section_pages, %error, "XMemAllocatePhysicalPages: section creation failed");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        // Every physical-page section starts reserved; `commit` sets bits
+        // only after Windows successfully commits a mapped page range.
+        let committed = (0..section_pages.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        sections.push((
+            section_start,
+            Arc::new(Section(handle, committed, section_size, Mutex::default(), fault_commit)),
+        ));
+        section_start += section_pages;
     }
+
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        sections = sections.len(),
+        fault_commit,
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every physical-page section starts reserved; `commit` sets bits only after
-    // Windows successfully commits the corresponding mapped page range.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), fault_commit));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
-    for index in 0..n {
-        let number = first + index * FRAMES;
-        physical.pages.insert(number, Page { section: section.clone(), place: None });
-        // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+    for (section_start, section) in sections {
+        let section_pages = section.2 / PAGE;
+        for local_index in 0..section_pages {
+            let index = section_start + local_index;
+            let number = first + index * FRAMES;
+            physical.pages.insert(number, Page { section: section.clone(), place: None });
+            // SAFETY: the title passes room for `n` page numbers.
+            unsafe { pages.add(index).write(number) };
+        }
     }
     1
 }
@@ -2101,6 +2145,25 @@ mod tests {
         assert!(commit_physical_pages_on_fault(false, true));
         assert!(commit_physical_pages_on_fault(true, false));
         assert!(!commit_physical_pages_on_fault(false, false));
+    }
+
+    #[test]
+    fn fault_committed_physical_pages_use_bounded_releasable_sections() {
+        let mut remaining = LOW_RAM_SECTION_PAGES * 2 + 17;
+        let mut chunks = Vec::new();
+        while remaining > 0 {
+            let next = next_physical_section_pages(remaining, true);
+            assert!(next > 0 && next <= LOW_RAM_SECTION_PAGES);
+            chunks.push(next);
+            remaining -= next;
+        }
+        assert_eq!(chunks, [LOW_RAM_SECTION_PAGES, LOW_RAM_SECTION_PAGES, 17]);
+
+        // Preserve the previous one-section behavior for eager commits.
+        assert_eq!(
+            next_physical_section_pages(LOW_RAM_SECTION_PAGES * 2 + 17, false),
+            LOW_RAM_SECTION_PAGES * 2 + 17
+        );
     }
 
     /// Every physical-page allocation starts with an uncommitted bitmap;
