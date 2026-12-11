@@ -130,10 +130,7 @@ fn shader_save_filter() -> &'static ShaderSaveFilter {
 }
 
 fn should_save_shader(hash: &str) -> bool {
-    match shader_save_filter() {
-        ShaderSaveFilter::All => true,
-        ShaderSaveFilter::Only(hashes) => normalized_shader_save_hash(hash).is_some_and(|hash| hashes.contains(&hash)),
-    }
+    should_save_shader_with_filter(hash, shader_save_filter())
 }
 
 fn should_save_shader_with_filter(hash: &str, filter: &ShaderSaveFilter) -> bool {
