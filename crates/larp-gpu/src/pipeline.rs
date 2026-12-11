@@ -16,7 +16,7 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -78,6 +78,70 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Selects which translated shader containers are written by `LARP_SHADER_SAVE`.
+/// With no filter, preserve the historical behavior and save every shader.
+#[derive(Debug, PartialEq, Eq)]
+enum ShaderSaveFilter {
+    All,
+    Only(HashSet<String>),
+}
+
+fn normalized_shader_save_hash(value: &str) -> Option<String> {
+    let value = value.trim();
+    let value = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+    if value.len() != 16 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
+}
+
+fn parse_shader_save_filter(value: Option<&str>) -> ShaderSaveFilter {
+    let Some(value) = value else {
+        return ShaderSaveFilter::All;
+    };
+    let hashes = value
+        .split(|character: char| character.is_ascii_whitespace() || matches!(character, ',' | ';'))
+        .filter_map(normalized_shader_save_hash)
+        .collect();
+    ShaderSaveFilter::Only(hashes)
+}
+
+fn shader_save_filter() -> &'static ShaderSaveFilter {
+    static FILTER: OnceLock<ShaderSaveFilter> = OnceLock::new();
+    FILTER.get_or_init(|| {
+        let Some(value) = std::env::var_os("LARP_SHADER_SAVE_HASHES") else {
+            tracing::info!("shader save: all translated shaders selected (LARP_SHADER_SAVE_HASHES unset)");
+            return ShaderSaveFilter::All;
+        };
+        let value = value.to_string_lossy();
+        let filter = parse_shader_save_filter(Some(value.as_ref()));
+        match &filter {
+            ShaderSaveFilter::Only(hashes) if hashes.is_empty() => {
+                tracing::warn!("shader save: LARP_SHADER_SAVE_HASHES contains no valid 16-digit hashes; no shaders will be written");
+            }
+            ShaderSaveFilter::Only(hashes) => {
+                tracing::info!(hashes = hashes.len(), "shader save: restricted to selected shader hashes");
+            }
+            ShaderSaveFilter::All => unreachable!("an explicit filter cannot parse as All"),
+        }
+        filter
+    })
+}
+
+fn should_save_shader(hash: &str) -> bool {
+    match shader_save_filter() {
+        ShaderSaveFilter::All => true,
+        ShaderSaveFilter::Only(hashes) => normalized_shader_save_hash(hash).is_some_and(|hash| hashes.contains(&hash)),
+    }
+}
+
+fn should_save_shader_with_filter(hash: &str, filter: &ShaderSaveFilter) -> bool {
+    match filter {
+        ShaderSaveFilter::All => true,
+        ShaderSaveFilter::Only(hashes) => normalized_shader_save_hash(hash).is_some_and(|hash| hashes.contains(&hash)),
+    }
+}
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
@@ -165,12 +229,14 @@ impl Shader {
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if should_save_shader(&self.hash) {
+                        let dir = std::path::PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                        if let Ok(t) = &done {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        }
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -1152,5 +1218,46 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+
+#[cfg(test)]
+mod shader_save_filter_tests {
+    use super::{ShaderSaveFilter, normalized_shader_save_hash, parse_shader_save_filter, should_save_shader_with_filter};
+
+    const COMPUTE_A: &str = "512416d975ace48b";
+    const PIXEL_B: &str = "6318f669e4f17d65";
+
+    #[test]
+    fn no_filter_preserves_save_all_behavior() {
+        let filter = parse_shader_save_filter(None);
+        assert_eq!(filter, ShaderSaveFilter::All);
+        assert!(should_save_shader_with_filter(COMPUTE_A, &filter));
+        assert!(should_save_shader_with_filter(PIXEL_B, &filter));
+    }
+
+    #[test]
+    fn explicit_filter_selects_only_listed_hashes() {
+        let filter = parse_shader_save_filter(Some("512416d975ace48b, 6318f669e4f17d65"));
+        assert!(should_save_shader_with_filter(COMPUTE_A, &filter));
+        assert!(should_save_shader_with_filter(PIXEL_B, &filter));
+        assert!(!should_save_shader_with_filter("919bafe017d59512", &filter));
+    }
+
+    #[test]
+    fn filter_accepts_prefixed_mixed_case_hashes_and_separators() {
+        let filter = parse_shader_save_filter(Some("0x512416D975ACE48B;\n6318F669E4F17D65"));
+        assert!(should_save_shader_with_filter(COMPUTE_A, &filter));
+        assert!(should_save_shader_with_filter(PIXEL_B, &filter));
+        assert_eq!(normalized_shader_save_hash("  0X512416D975ACE48B "), Some(COMPUTE_A.to_owned()));
+    }
+
+    #[test]
+    fn empty_or_invalid_filter_selects_nothing() {
+        for value in ["", "all", "1234", "not-a-hash"] {
+            let filter = parse_shader_save_filter(Some(value));
+            assert!(!should_save_shader_with_filter(COMPUTE_A, &filter), "filter {value:?}");
+        }
     }
 }
