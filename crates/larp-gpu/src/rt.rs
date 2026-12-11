@@ -204,10 +204,17 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let low_ram = crate::hwinfo::total_ram_bytes().is_some_and(crate::hwinfo::at_most_16_gib);
-            if !host_ray_tracing_enabled(low_ram) {
-                tracing::warn!(
-                    "host ray tracing: disabled by low-RAM policy (system RAM <= 16 GiB); host structures are skipped and translated ray-query dispatches are dropped"
-                );
+            let explicitly_disabled = larp_core::switch::on("LARP_DISABLE_RT");
+            if !host_ray_tracing_enabled(low_ram, explicitly_disabled) {
+                if explicitly_disabled {
+                    tracing::warn!(
+                        "host ray tracing: explicitly disabled by LARP_DISABLE_RT; host structures are skipped and translated ray-query dispatches are dropped"
+                    );
+                } else {
+                    tracing::warn!(
+                        "host ray tracing: disabled by low-RAM policy (system RAM <= 16 GiB); host structures are skipped and translated ray-query dispatches are dropped"
+                    );
+                }
                 return None;
             }
             let r = make_ready();
@@ -222,10 +229,10 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
-/// Host ray tracing is kept off on low-RAM systems to leave memory for the
-/// title, texture streaming and D3D12 resources.
-fn host_ray_tracing_enabled(low_ram: bool) -> bool {
-    !low_ram
+/// Host ray tracing is kept off on low-RAM systems and can be disabled
+/// explicitly on any adapter with `LARP_DISABLE_RT=1`.
+fn host_ray_tracing_enabled(low_ram: bool, explicitly_disabled: bool) -> bool {
+    !low_ram && !explicitly_disabled
 }
 
 /// [`Ready`] if it is made, without making it.
@@ -3057,8 +3064,14 @@ mod low_ram_policy_tests {
 
     #[test]
     fn host_ray_tracing_is_disabled_on_low_ram_systems() {
-        assert!(!host_ray_tracing_enabled(true));
-        assert!(host_ray_tracing_enabled(false));
+        assert!(!host_ray_tracing_enabled(true, false));
+        assert!(host_ray_tracing_enabled(false, false));
+    }
+
+    #[test]
+    fn explicit_switch_disables_host_ray_tracing_on_any_system() {
+        assert!(!host_ray_tracing_enabled(false, true));
+        assert!(!host_ray_tracing_enabled(true, true));
     }
 }
 
