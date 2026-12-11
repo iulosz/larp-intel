@@ -720,18 +720,17 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// A pagefile-backed section, and a bitmap of its 64 KiB pages committed
-/// by `commit` when mapped. A page committed through any view is committed
-/// for all its views. Then its bytes, which places hold a page, and whether
-/// it is the alias pool's ([`alias_pool_pages`]): alias-pool views stay
-/// reserved and are committed only by the access-fault handler.
+/// A pagefile-backed section, a bitmap of its committed 64 KiB pages, its
+/// size and places, and whether its pages are committed by the access-fault
+/// handler. The alias pool always uses fault-time commits; on systems with
+/// at most 16 GiB of RAM, ordinary physical-page sections do too.
 struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
 static ALIAS_POOL_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Pages of the alias pool committed for an access of title memory there.
-static ALIAS_POOL_TOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAULT_COMMITTED_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The title's alias pool is the allocation of `count` physical pages (the
 /// count the build's hooks gave the title in place of the console's). The
@@ -760,14 +759,14 @@ pub fn alias_pool_pages(count: usize) {
         // on while it is held is one no later handler serves: the process
         // dies. A reserved page of a mapped view, outside a change of
         // mapping, is a page of the pool:
-        // - only this module of the layer makes sections
-        //   (`XMemAllocatePhysicalPages`), so a mapped view of ours is a
-        //   view of physical pages (a reserved page of a mapped view made
-        //   by another library in the process is committed as well, and
-        //   warned of below as the pool's: the address it names tells);
-        // - ordinary physical-page sections are always made reserved;
-        //   every page of a mapped view is committed by `commit` before the
-        //   mapping change ends, or the view is taken away again;
+        // - this module makes the pagefile-backed sections
+        //   (`XMemAllocatePhysicalPages`), so its mapped views are physical
+        //   pages (a reserved view made by another library is also committed
+        //   on access, as the handler cannot distinguish its owner);
+        // - the alias pool always remains reserved until access, and on
+        //   systems with at most 16 GiB RAM ordinary physical-page sections
+        //   do too; higher-RAM systems commit ordinary mapped ranges in
+        //   `commit` before the mapping change ends;
         // - during a change, a fault inside it is waited out by
         //   `larp_gpu::title_memory_remapping`'s handler, which is registered
         //   after this one (at the first change; this one before the title
@@ -784,21 +783,20 @@ pub fn alias_pool_pages(count: usize) {
         if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        // SAFETY: a reserved page of a view of the pool's reserved section.
-        // The pool's pages are never marked in `Section`'s committed bits
-        // (`commit` returns at once for the pool), so none is left unset here
-        // for a later `commit` to trust.
+        // SAFETY: a reserved 4-KiB page of a mapped SEC_RESERVE view. Pages
+        // handled here are not marked in Section's bitmap: commit() returns
+        // at once for these sections, so it must not trust a stale bit later.
         if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let n = FAULT_COMMITTED_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
-            tracing::warn!(
+            tracing::debug!(
                 n,
                 at = format_args!("{at:#x}"),
                 code = format_args!("{:#x}", r.ExceptionAddress as usize),
                 write = r.ExceptionInformation[0] == 1,
-                "alias pool: the title accessed its memory, the page committed"
+                "physical page: reserved mapped page committed on first access"
             );
         }
         EXCEPTION_CONTINUE_EXECUTION
@@ -1005,6 +1003,25 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether physical-page sections must wait for CPU access before committing.
+/// SEC_RESERVE pages are committed in 4-KiB units by the vectored handler.
+fn commit_physical_pages_on_fault(alias_pool: bool, low_ram: bool) -> bool {
+    alias_pool || low_ram
+}
+
+fn low_ram_system() -> bool {
+    static LOW_RAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOW_RAM.get_or_init(|| {
+        let low_ram = larp_gpu::hwinfo::total_ram_bytes().is_some_and(larp_gpu::hwinfo::at_most_16_gib);
+        if low_ram {
+            tracing::info!(
+                "xmem: low-RAM mode; physical pages are committed in 4-KiB units on first CPU access (system RAM <= 16 GiB)"
+            );
+        }
+        low_ram
+    })
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1036,7 +1053,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             )
         }
     };
-    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let alias_pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let fault_commit = commit_physical_pages_on_fault(alias_pool, low_ram_system());
     let handle = make(SEC_RESERVE);
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
@@ -1053,7 +1071,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Every physical-page section starts reserved; `commit` sets bits only after
     // Windows successfully commits the corresponding mapped page range.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), fault_commit));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
@@ -1587,6 +1605,9 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
+    // Alias-pool sections always take this path. On <=16-GiB systems,
+    // ordinary physical-page sections do too: the access-fault handler
+    // commits only the 4-KiB page the CPU actually touches.
     if slice.section.4 {
         return true;
     }
@@ -2075,8 +2096,16 @@ mod tests {
         assert!(!reservations().contains_key(&base));
     }
 
+    #[test]
+    fn ordinary_physical_pages_use_fault_commits_only_on_low_ram_systems() {
+        assert!(commit_physical_pages_on_fault(false, true));
+        assert!(commit_physical_pages_on_fault(true, false));
+        assert!(!commit_physical_pages_on_fault(false, false));
+    }
+
     /// Every physical-page allocation starts with an uncommitted bitmap;
-    /// `XMemMapPhysicalPages` commits mapped ranges through `commit`.
+    /// mapped ranges are committed eagerly on higher-RAM systems and on
+    /// first 4-KiB CPU access on low-RAM systems.
     #[test]
     fn physical_page_sections_start_with_no_committed_pages() {
         let mut count = 3usize;
