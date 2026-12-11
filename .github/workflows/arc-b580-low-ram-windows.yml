@@ -1,0 +1,80 @@
+name: Arc B580 low-RAM Windows build
+
+on:
+  push:
+    branches:
+      - perf/arc-b580-low-ram-memory
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arc-b580-low-ram-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build-test:
+    name: Windows x64 tests and release build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: perf/arc-b580-low-ram-memory
+          fetch-depth: 0
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check complete workspace
+        run: cargo check --workspace
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Check diagnostics feature build
+        run: cargo check --workspace --features diagnostics
+
+      - name: Build Windows x64 release executable
+        run: cargo build --release -p larp
+
+      - name: Prepare build artifact and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target\release\larp.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Release executable not found: $exe"
+          }
+
+          New-Item -ItemType Directory -Path 'artifacts' -Force | Out-Null
+          Copy-Item -LiteralPath $exe -Destination 'artifacts\larp.exe' -Force
+          $hash = (Get-FileHash -LiteralPath 'artifacts\larp.exe' -Algorithm SHA256).Hash
+
+          @"
+          Product: Larp
+          Branch: $env:GITHUB_REF_NAME
+          Commit: $env:GITHUB_SHA
+          Target: Windows x86_64 (MSVC)
+          Configuration: release
+          SHA256: $hash
+          "@ | Set-Content -LiteralPath 'artifacts\BUILD-INFO.txt' -Encoding UTF8
+
+          Get-Item 'artifacts\larp.exe' | Select-Object Name, Length
+          Write-Host "SHA256: $hash"
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-arc-b580-low-ram-${{ github.sha }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
