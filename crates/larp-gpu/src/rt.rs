@@ -203,6 +203,13 @@ fn ready() -> Option<&'static Ready> {
     }
     READY
         .get_or_init(|| {
+            let low_ram = crate::hwinfo::total_ram_bytes().is_some_and(crate::hwinfo::at_most_16_gib);
+            if !host_ray_tracing_enabled(low_ram) {
+                tracing::warn!(
+                    "host ray tracing: disabled by low-RAM policy (system RAM <= 16 GiB); host structures are skipped and translated ray-query dispatches are dropped"
+                );
+                return None;
+            }
             let r = make_ready();
             if r.is_none() {
                 tracing::warn!(
@@ -213,6 +220,12 @@ fn ready() -> Option<&'static Ready> {
             r
         })
         .as_ref()
+}
+
+/// Host ray tracing is kept off on low-RAM systems to leave memory for the
+/// title, texture streaming and D3D12 resources.
+fn host_ray_tracing_enabled(low_ram: bool) -> bool {
+    !low_ram
 }
 
 /// [`Ready`] if it is made, without making it.
@@ -3036,6 +3049,17 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
     }
     *cursor += 1;
     Some(item)
+}
+
+#[cfg(test)]
+mod low_ram_policy_tests {
+    use super::host_ray_tracing_enabled;
+
+    #[test]
+    fn host_ray_tracing_is_disabled_on_low_ram_systems() {
+        assert!(!host_ray_tracing_enabled(true));
+        assert!(host_ray_tracing_enabled(false));
+    }
 }
 
 #[cfg(test)]
