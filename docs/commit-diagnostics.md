@@ -24,3 +24,19 @@ policy, the frame rate, streaming budgets, or the GPU's safety workarounds.
 For comparison, use a warm cache and the same save, camera, driver and graphics
 settings. Leave the title running for five minutes and then close it normally
 to preserve the complete log. The manual Windows build is sufficient.
+
+## Comparing the Arc command-recording optimization
+
+This change shares pipeline labels across lists and takes the keep-alive lock
+once for each pipeline/root pair, rather than twice. It also extends the
+existing per-container capacity policy to more CPU-side list metadata: ordinary
+allocations are reused, while backing storage estimated above 256 KiB is
+discarded when clearing the list. It does not drop command allocators,
+alter list cuts/barriers, or change shader keys, cache files, or graphics settings.
+
+Compare the previous and new executables on the same save and route using
+identical settings and logging flags. After loading, compare frame times
+(including p95), the "preparing" time in the frame log, private commit at the
+same elapsed times, and whether the run reports device removal. A high GPU-use
+percentage alone is not a performance regression. Keep the previous executable
+for rollback. The change cannot be expected to remove driver or title memory.

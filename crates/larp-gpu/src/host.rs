@@ -7,7 +7,7 @@
 //! overlap there.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -3828,7 +3828,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Mutex<std::collections::BTreeSet<Arc<str>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -5303,6 +5303,15 @@ struct Deferred {
 }
 
 impl Deferred {
+    fn keep(&mut self, object: &impl Interface) {
+        // Once per list, even if subsequent binds name the same interface.
+        if self.kept_ids.insert(object.as_raw() as usize)
+            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        {
+            self.kept.push(object);
+        }
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -5426,6 +5435,44 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
         } else {
             self.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod list_tracking_reuse_tests {
+    use super::{KEEP_BYTES, Reuse};
+    use std::collections::HashMap;
+
+    #[test]
+    fn small_recording_storage_is_reused() {
+        let mut entries = Vec::with_capacity(128);
+        entries.push((1usize, 2usize, 3usize));
+        let entries_cap = entries.capacity();
+        entries.reuse();
+        assert!(entries.is_empty());
+        assert_eq!(entries.capacity(), entries_cap);
+
+        let mut named = HashMap::with_capacity(128);
+        named.insert(1usize, 2usize);
+        let named_cap = named.capacity();
+        named.reuse();
+        assert!(named.is_empty());
+        assert_eq!(named.capacity(), named_cap);
+    }
+
+    #[test]
+    fn unusually_large_recording_storage_is_not_kept_idle() {
+        let mut entries = Vec::with_capacity(KEEP_BYTES / std::mem::size_of::<usize>() + 1);
+        entries.push(1usize);
+        entries.reuse();
+        assert!(entries.is_empty());
+        assert_eq!(entries.capacity(), 0);
+
+        let mut named = HashMap::with_capacity(KEEP_BYTES / std::mem::size_of::<(usize, usize)>() + 1);
+        named.insert(1usize, 2usize);
+        named.reuse();
+        assert!(named.is_empty());
+        assert_eq!(named.capacity(), 0);
     }
 }
 
@@ -7057,7 +7104,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<Arc<str>> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -11921,7 +11968,7 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
-            let pipelines: std::collections::BTreeSet<String> = runs
+            let pipelines: std::collections::BTreeSet<Arc<str>> = runs
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
@@ -11930,7 +11977,7 @@ impl Host {
         });
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
-            let pipelines: std::collections::BTreeSet<String> = runs
+            let pipelines: std::collections::BTreeSet<Arc<str>> = runs
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
@@ -12483,17 +12530,17 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -12501,7 +12548,7 @@ impl HostList {
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -13102,10 +13149,10 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
+    pub(crate) fn used_pipeline(&self, name: &Arc<str>) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+        if !pipelines.contains(name.as_ref()) {
+            pipelines.insert(Arc::clone(name));
         }
     }
 
@@ -13785,14 +13832,14 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        self.deferred().keep(object);
+    }
+
+    /// Keep the pipeline and root signature together while recording their bind.
+    pub(crate) fn keep_pipeline(&self, pipeline: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         let mut deferred = self.deferred();
-        // Once per list: a pipeline and its root signature are named at
-        // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(object);
-        }
+        deferred.keep(pipeline);
+        deferred.keep(root);
     }
 
     #[cfg(test)]

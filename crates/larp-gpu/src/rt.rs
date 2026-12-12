@@ -3541,7 +3541,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
-    l.used_pipeline("[layer: host ray-tracing builds]");
+    {
+        static NAME: std::sync::LazyLock<std::sync::Arc<str>> =
+            std::sync::LazyLock::new(|| "[layer: host ray-tracing builds]".into());
+        l.used_pipeline(&NAME);
+    }
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
@@ -3747,7 +3751,11 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    l.used_pipeline("[layer: position copies]");
+    {
+        static NAME: std::sync::LazyLock<std::sync::Arc<str>> =
+            std::sync::LazyLock::new(|| "[layer: position copies]".into());
+        l.used_pipeline(&NAME);
+    }
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
