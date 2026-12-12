@@ -85,3 +85,18 @@ pipelines, and it is not a byte limit. Pipelines requested during gameplay can
 still become live; reducing warm retention may trade lower startup commit for
 first-use stalls, and may not reduce steady-state commit after a long session.
 The normal behavior is unchanged when the cap is unset.
+
+## Comparing cheaper command recording
+
+Direct mesh dispatch uses the command list interface the layer already
+requires, without querying the interface again for each dispatch. DRED still
+emits the same marker command before each recorded operation and keeps its
+text and copy fault range. Release builds share pipeline labels between those
+records; the temporary UTF-16 encoding buffer is reused on each recording
+thread. The GPU commands, mesh-rest transitions and allocator lifetime rules
+are unchanged.
+
+Keep the same DRED setting, pipeline cap, route and graphics settings when
+comparing builds. Use the ordinary log to compare the preparation time,
+per-window frame-time p95/p99 and maximum, and process commit. A CPU recording
+change does not by itself reduce the GPU's render workload.

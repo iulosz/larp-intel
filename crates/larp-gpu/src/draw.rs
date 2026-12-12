@@ -8,6 +8,8 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+#[cfg(not(feature = "diagnostics"))]
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4473,7 +4475,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("dispatch"));
+        list.note_program("dispatch", || self.program_name());
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
@@ -4922,15 +4924,10 @@ impl State {
         (notes, views)
     }
 
-    /// What a draw or dispatch runs, for the device-removed report of a
-    /// build without diagnostics (`HostList::note_program`): its kind and
-    /// the pipeline, whose name is its programs'.
+    /// Shares the pipeline label with the device-removed breadcrumbs.
     #[cfg(not(feature = "diagnostics"))]
-    fn program_text(&self, kind: &str) -> String {
-        match crate::pipeline::host_pipeline(self.pipeline as This) {
-            Some(p) => format!("{kind} {}", p.name),
-            None => kind.to_owned(),
-        }
+    fn program_name(&self) -> Option<Arc<str>> {
+        crate::pipeline::host_pipeline(self.pipeline as This).map(|p| Arc::clone(&p.name))
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -5297,35 +5294,33 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
-                        list.leave_mesh();
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = self.prepare_for(list, false, true);
+        if ran {
+            // List7 is required when the host list is made and inherits
+            // DispatchMesh from List6. Reuse that interface per dispatch.
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program("mesh", || self.program_name());
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
+                list.leave_mesh();
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6691,7 +6686,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("draw"));
+            list.note_program("draw", || self.program_name());
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -6991,7 +6986,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("indexed"));
+            list.note_program("indexed", || self.program_name());
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -7202,7 +7197,7 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        list.note_program("indirect", || self.program_name());
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,

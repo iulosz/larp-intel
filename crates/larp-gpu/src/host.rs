@@ -3910,7 +3910,58 @@ const LEASE_BEHIND: usize = 2;
 pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
-type Note = (String, Option<(u64, u64)>);
+type Note = (MarkerText, Option<(u64, u64)>);
+
+/// Release-build program notes share an existing pipeline label, rather than
+/// owning a concatenated copy for every command. Detailed notes still own
+/// their text. Both encode the same bytes into the D3D12 marker.
+enum MarkerText {
+    Owned(String),
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    Program { kind: &'static str, name: Option<Arc<str>> },
+}
+
+impl MarkerText {
+    fn parts(&self) -> [&str; 3] {
+        match self {
+            Self::Owned(text) => [text, "", ""],
+            #[cfg(any(not(feature = "diagnostics"), test))]
+            Self::Program { kind, name: Some(name) } => [kind, " ", name],
+            #[cfg(any(not(feature = "diagnostics"), test))]
+            Self::Program { kind, name: None } => [kind, "", ""],
+        }
+    }
+
+    fn encode(&self, buf: &mut Vec<u16>) {
+        buf.clear();
+        buf.extend(self.parts().into_iter().flat_map(str::encode_utf16));
+        buf.push(0);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn rendered(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Owned(text) => std::borrow::Cow::Borrowed(text),
+            #[cfg(test)]
+            Self::Program { .. } => std::borrow::Cow::Owned(self.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for MarkerText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for part in self.parts() {
+            f.write_str(part)?;
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    // SetMarker copies its bytes at record time. Reuse their staging storage
+    // on the recording thread, keeping the full original UTF-16 text.
+    static MARKER_WIDE: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// A host list's notes, shared with [`NOTED`].
 type Notes = std::sync::Arc<Mutex<Vec<Note>>>;
@@ -11905,7 +11956,7 @@ impl Host {
                                 // (all of them: the one the card stopped in may be the
                                 // list's first, as vkd3d-proton's breadcrumbs showed)
                                 for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    tracing::warn!("  unfinished list {n} command: {}", note.0.rendered().chars().take(6000).collect::<String>());
                                 }
                             }
                             wait_long(self.event, "a host submission");
@@ -12402,7 +12453,7 @@ impl HostList {
                 // ...}`, which the sums by placement read): a dispatch's
                 // note runs to thousands of characters, and cut at 300
                 // those sums saw only the shortest notes.
-                let full = &notes[i].0;
+                let full = notes[i].0.rendered();
                 let mut text: String = full.chars().take(300).collect();
                 if text.len() < full.len()
                     && let Some(at) = full.rfind(" {mem ")
@@ -12958,7 +13009,7 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            self.marker(what, range);
+            self.marker(MarkerText::Owned(what), range);
             crate::copystat::add(crate::copystat::C::NoteNs, started.elapsed().as_nanos() as u64);
         }
     }
@@ -12970,9 +13021,9 @@ impl HostList {
     /// is, so the report reads the two alike; with nothing else noted, a
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
-    pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
+    pub(crate) fn note_program(&self, kind: &'static str, name: impl FnOnce() -> Option<Arc<str>>) {
         if dred_on() {
-            self.marker(what(), None);
+            self.marker(MarkerText::Program { kind, name: name() }, None);
         }
     }
 
@@ -12985,20 +13036,32 @@ impl HostList {
             #[cfg(feature = "diagnostics")]
             self.note(|| what.to_owned(), None);
             #[cfg(not(feature = "diagnostics"))]
-            self.marker(what.to_owned(), None);
+            self.marker(MarkerText::Owned(what.to_owned()), None);
         }
     }
 
     /// A marker command with `what` as its text, and the text kept in the
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
-    fn marker(&self, what: String, range: Option<(u64, u64)>) {
-        let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+    fn marker(&self, what: MarkerText, range: Option<(u64, u64)>) {
         const UNICODE: u32 = 0;
-        // SAFETY: an open list; the marker is copied when recorded.
-        unsafe {
-            self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+        let record = |text: &mut Vec<u16>| {
+            what.encode(text);
+            // SAFETY: an open list; the marker's bytes are copied when recorded.
+            unsafe { self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32) };
         };
+        MARKER_WIDE.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                record(&mut scratch);
+                if scratch.capacity() > 16 * 1024 {
+                    // Do not keep an unusually large diagnostics label on a worker.
+                    *scratch = Vec::new();
+                }
+            } else {
+                // A callback re-entering on this thread must not alias the first marker.
+                record(&mut Vec::new());
+            }
+        });
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -13034,7 +13097,7 @@ impl HostList {
             }
         });
         if let Some(mut notes) = notes {
-            notes.push((text.into_owned(), None));
+            notes.push((MarkerText::Owned(text.into_owned()), None));
         }
     }
 
@@ -14602,7 +14665,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             #[cfg(feature = "diagnostics")]
             if i < noted {
                 for note in notes.iter().take(400) {
-                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
+                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.rendered().chars().take(6000).collect::<String>());
                 }
             }
         }
@@ -19079,8 +19142,29 @@ mod removal_report_tests {
     fn notes() -> Vec<Note> {
         ["indirect [compute aa]", "indirect [compute bb]", "dispatch [compute cc]", "indirect [compute dd]", "dispatch [compute ee]", "dispatch [compute ff]"]
             .into_iter()
-            .map(|n| (n.to_owned(), None))
+            .map(|n| (MarkerText::Owned(n.to_owned()), None))
             .collect()
+    }
+
+    #[test]
+    fn compact_markers_preserve_utf16_and_clear_the_reused_buffer() {
+        let label: Arc<str> = "programa 🛰".into();
+        let marker = MarkerText::Program { kind: "mesh", name: Some(Arc::clone(&label)) };
+        let expected = "mesh programa 🛰";
+        let mut scratch = Vec::with_capacity(32);
+        let addr = scratch.as_ptr();
+        marker.encode(&mut scratch);
+        assert_eq!(scratch, expected.encode_utf16().chain([0]).collect::<Vec<_>>());
+        assert_eq!(marker.to_string(), expected);
+        assert_eq!(Arc::strong_count(&label), 2);
+        assert_eq!(scratch.as_ptr(), addr);
+        let kind = MarkerText::Program { kind: "draw", name: None };
+        kind.encode(&mut scratch);
+        assert_eq!(scratch, [100, 114, 97, 119, 0]);
+        assert_eq!(
+            marker_texts(&[M, M], &[(marker, None), (kind, None)], None),
+            [(0, expected.to_owned()), (1, "draw".to_owned())],
+        );
     }
 
     #[test]
@@ -19097,7 +19181,7 @@ mod removal_report_tests {
     #[test]
     fn a_copy_note_places_the_fault() {
         let history = [M, C];
-        let notes = vec![("copy".to_owned(), Some((0x1000, 0x100)))];
+        let notes = vec![(MarkerText::Owned("copy".to_owned()), Some((0x1000, 0x100)))];
         assert_eq!(marker_texts(&history, &notes, Some(0x1010))[0].1, "copy (fault at source +0x10)");
         assert_eq!(marker_texts(&history, &notes, None)[0].1, "copy");
     }
@@ -19157,9 +19241,9 @@ mod removal_report_tests {
         // The mock is not made through `notes_of`: registered here as a
         // made list is with the data on.
         NOTED.lock().unwrap().push((at, std::sync::Arc::downgrade(&list.notes)));
-        list.notes.lock().unwrap().push(("dispatch [compute cc]".to_owned(), None));
+        list.notes.lock().unwrap().push((MarkerText::Owned("dispatch [compute cc]".to_owned()), None));
         let found = noted(at).expect("registered");
-        assert_eq!(found.lock().unwrap()[0].0, "dispatch [compute cc]");
+        assert_eq!(found.lock().unwrap()[0].0.to_string(), "dispatch [compute cc]");
         drop(found);
         drop(list);
         assert!(noted(at).is_none(), "a dropped list's notes are gone");
