@@ -42,7 +42,7 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
-//! **The lock.** `POOLS` protects the table of heaps and their free pieces.
+//! **The locks.** Each kind protects its own table of heaps and free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
@@ -126,6 +126,9 @@ impl Free {
 
     /// The first free piece at least `len` long: its offset and length.
     fn fit(&self, len: u64) -> Option<(u64, u64)> {
+        if self.bytes < len {
+            return None;
+        }
         self.pieces
             .iter()
             .find(|&(_, &n)| n >= len)
@@ -174,19 +177,16 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+const POOL_KINDS: [&str; 4] = ["card", "upload", "readback", "shared"];
+static POOLS: [Mutex<Pool>; POOL_KINDS.len()] =
+    [const { Mutex::new(Pool { heaps: Vec::new(), refused: false }) }; POOL_KINDS.len()];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
+    POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -194,19 +194,18 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
+/// The kind lock protects its table only: the heap is made with no lock held, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
+/// A heap is visible to its pool only once installed, so nothing cuts from it or
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         let fullest = pool
             .heaps
             .iter()
@@ -247,8 +246,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
@@ -267,8 +265,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
     };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -293,8 +290,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind];
+        let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -500,7 +496,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps = (0..POOLS.len()).map(|kind| pool(kind).heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
@@ -510,9 +506,51 @@ pub(crate) fn counts() -> [u64; 5] {
     ]
 }
 
+/// Sample each pool separately; never hold two kind locks at once.
+pub(crate) fn commit_diag() {
+    for (kind, name) in POOL_KINDS.into_iter().enumerate() {
+        let (heaps, empty_heaps, free_bytes) = {
+            let p = pool(kind);
+            let mut heaps = 0;
+            let mut empty_heaps = 0;
+            let mut free_bytes = 0;
+            for h in p.heaps.iter().flatten() {
+                heaps += 1;
+                empty_heaps += u64::from(h.empty());
+                free_bytes += h.free.bytes;
+            }
+            (heaps, empty_heaps, free_bytes)
+        };
+        let capacity_bytes = heaps * HEAP;
+        tracing::info!(
+            kind = name, heaps, empty_heaps, capacity_bytes, free_bytes,
+            used_bytes = capacity_bytes - free_bytes,
+            "commit diag: placed heap fill"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn different_heap_kinds_can_be_locked_at_the_same_time() {
+        let _card = pool(0);
+        assert!(matches!(POOLS[0].try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        assert!(POOLS[1].try_lock().is_ok());
+    }
+
+    #[test]
+    fn free_bytes_do_not_make_a_fragmented_span_fit() {
+        let mut free = Free::first_taken(4 * STEP, STEP);
+        free.take(STEP, 3 * STEP, 3 * STEP);
+        free.give_back(0, STEP);
+        free.give_back(2 * STEP, STEP);
+        assert_eq!(free.bytes, 2 * STEP);
+        assert_eq!(free.fit(2 * STEP), None);
+        assert_eq!(free.fit(STEP), Some((0, STEP)));
+    }
 
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {

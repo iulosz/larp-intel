@@ -50,10 +50,75 @@ fn scan(
     Some(bytes)
 }
 
+/// Cumulative 100 ns ticks; system total includes idle.
+#[derive(Clone, Copy)]
+struct Cpu {
+    process: u64,
+    total: u64,
+    idle: u64,
+}
+
+impl Cpu {
+    fn rates(self, before: Self) -> Option<(f64, f64)> {
+        let total = self.total.checked_sub(before.total)?;
+        let active = total.checked_sub(self.idle.checked_sub(before.idle)?)?;
+        let process = self.process.checked_sub(before.process)?;
+        if total == 0 || process > total {
+            return None;
+        }
+        Some((100.0 * process as f64 / total as f64, 100.0 * active as f64 / total as f64))
+    }
+}
+
+fn cpu_ticks() -> Option<Cpu> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetActiveProcessorGroupCount, GetCurrentProcess, GetProcessTimes, GetSystemTimes,
+    };
+    fn ticks(t: FILETIME) -> u64 {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+    let [mut idle, mut kernel, mut user, mut created, mut exited, mut process_kernel, mut process_user] =
+        [FILETIME::default(); 7];
+    // SAFETY: output pointers are valid and refer to distinct local values.
+    // On multi-group machines GetSystemTimes may only see the caller's group,
+    // while the process time covers every group. Do not compare those.
+    unsafe {
+        if GetActiveProcessorGroupCount() != 1
+            || GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0
+            || GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut process_kernel, &mut process_user) == 0
+        {
+            return None;
+        }
+    }
+    Some(Cpu {
+        process: ticks(process_kernel).checked_add(ticks(process_user))?,
+        total: ticks(kernel).checked_add(ticks(user))?,
+        idle: ticks(idle),
+    })
+}
+
+fn system_pressure() {
+    static PREVIOUS_CPU: Mutex<Option<Cpu>> = Mutex::new(None);
+    let now = cpu_ticks();
+    let previous = std::mem::replace(
+        &mut *PREVIOUS_CPU.lock().unwrap_or_else(|e| e.into_inner()), now
+    );
+    let rates = now.zip(previous).and_then(|(now, before)| now.rates(before));
+    let available_ram_bytes = crate::host::available_physical_ram();
+    tracing::info!(
+        process_cpu_pct = ?rates.map(|r| r.0),
+        system_cpu_pct = ?rates.map(|r| r.1),
+        ?available_ram_bytes,
+        "commit diag: system pressure"
+    );
+}
+
 pub(crate) fn sample() {
     if !*ENABLED {
         return;
     }
+    system_pressure();
     let accounted = crate::hostmem::now();
     let [placed, returned, lost, heaps, heaps_released] = crate::heaps::counts();
     let (kept_lists, idle_lists, idle_upload_bytes) = crate::list::commit_diag_counts();
@@ -62,6 +127,7 @@ pub(crate) fn sample() {
         placed, returned, lost, heaps, heaps_released, kept_lists, idle_lists, idle_upload_bytes,
         "commit diag: host accounting and placed buffer totals"
     );
+    crate::heaps::commit_diag();
     for (i, pool) in crate::hostmem::POOLS.into_iter().enumerate() {
         for (j, place) in ["card", "pc"].into_iter().enumerate() {
             // Totals, not differences: concurrent create/release callbacks need
@@ -127,7 +193,16 @@ pub(crate) fn sample() {
 
 #[cfg(test)]
 mod tests {
-    use super::scan;
+    use super::{Cpu, scan};
+
+    #[test]
+    fn distinguishes_global_cpu_busy_from_process_share() {
+        let before = Cpu { process: 50, total: 400, idle: 100 };
+        let after = Cpu { process: 150, total: 800, idle: 200 };
+        assert_eq!(after.rates(before), Some((25.0, 75.0)));
+        assert_eq!(before.rates(before), None);
+        assert_eq!(before.rates(after), None);
+    }
 
     #[test]
     fn counts_only_committed_bytes_and_clips_at_region_end() {

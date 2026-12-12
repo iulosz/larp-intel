@@ -199,3 +199,10 @@ jobs:
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
+      - name: Upload matching Windows profiling symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-windows-symbols-${{ github.sha }}
+          path: target/release/larp.pdb
+          retention-days: 7
+          if-no-files-found: warn

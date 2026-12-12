@@ -40,3 +40,31 @@ identical settings and logging flags. After loading, compare frame times
 same elapsed times, and whether the run reports device removal. A high GPU-use
 percentage alone is not a performance regression. Keep the previous executable
 for rollback. The change cannot be expected to remove driver or title memory.
+
+## CPU, GPU, and RAM investigation on Windows
+
+- **System pressure:** reports available physical RAM and interval-average CPU
+  for LARP and for the whole system separately. CPU percentages are relative
+  to all logical processors in a single processor group; they are unavailable
+  for the first sample and intentionally omitted on multi-group systems.
+- **Placed heaps:** `commit diag: placed heap fill` separates card, upload,
+  readback and shared pools. Free bytes inside partly used heaps are not
+  releasable like fully empty heaps. These are allocated buffer-heap bytes,
+  not a measurement of all driver commit, physical RAM or VRAM residency.
+  Pool locks are now independent; allocation, reuse and release rules did not
+  change. Samples are taken separately by pool, not atomically.
+- **CPU call stacks:** the manual Windows workflow also saves the matching
+  `larp.pdb` separately from the executable. Add the folder containing that
+  exact PDB to WPA's symbol path. It identifies available LARP code locations,
+  not the game's or Intel's private symbols.
+- **One short trace:** after loading the map, capture 45–60 seconds with WPA's
+  companion Windows Performance Recorder: CPU Usage, GPU Activity and Disk
+  I/O. Use the same save/route, resolution and frame generation state, and keep
+  `LARP_CARD_TIMES` off. Compare CPU stacks for `larp.exe` to the rest of the
+  system; correlate slow intervals with GPU queue activity and disk latency.
+  Keep the ordinary `play.log` for commit, GPU budget, and uninstrumented
+  frame-time comparisons. The log's `preparing` field is not system CPU use.
+
+Use [Microsoft's WPR resource profiles](https://learn.microsoft.com/windows-hardware/test/wpt/built-in-recording-profiles).
+Do not treat high occupancy alone as a fault: compare real frame intervals,
+RAM pressure, and device-removal errors at the same visual settings.
