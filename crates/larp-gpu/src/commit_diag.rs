@@ -119,6 +119,7 @@ pub(crate) fn sample() {
         return;
     }
     system_pressure();
+    crate::pipeline::commit_diag_shaders();
     let accounted = crate::hostmem::now();
     let [placed, returned, lost, heaps, heaps_released] = crate::heaps::counts();
     let (kept_lists, idle_lists, idle_upload_bytes) = crate::list::commit_diag_counts();

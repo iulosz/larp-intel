@@ -899,18 +899,25 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
-        let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        // Borrow ordinary code or unpack just once per stage, with the
+        // same bytes held through both cache-key hashing and D3D12 creation.
+        // At most two stages: a compute shader or mesh/vertex plus pixel.
+        let bytes = |i: usize| -> Option<std::borrow::Cow<'_, [u8]>> {
+            match stages.get(i) {
+                Some(&(s, _, quad)) => translation(s, quad)?.dxil(),
+                None => Some(std::borrow::Cow::Borrowed(&[])),
+            }
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let codes = [bytes(0)?, bytes(1)?];
+        let dxil = |i: usize| codes[i].as_ref();
+        let code = |i: usize| {
+            let bytes = dxil(i);
+            if bytes.is_empty() {
+                D3D12_SHADER_BYTECODE::default()
+            } else {
+                D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
+            }
+        };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1025,9 +1032,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = stages.get(1).map(|_| dxil(1));
+            match larp_shader::emit::rect_list_gs(dxil(0), ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1407,13 +1413,6 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
-}
-
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
     D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -1679,7 +1678,6 @@ mod cache_tests {
                 super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
     }
 
     /// A serialized root signature with `constants` root constants.

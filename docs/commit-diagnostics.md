@@ -158,3 +158,24 @@ To test the Arc indirect optimization separately, use the same manual build and
 warmed cache, and change only `LARP_ARC_BATCH_INDIRECT` between runs (see
 [the Arc A/B guide](arc-batched-indirect.md)). Leave sampling enabled or disabled
 consistently in both runs. No ETL or full GPU timing is required.
+
+## Arc: lossless in-memory shader packing
+
+`LARP_ARC_COMPACT_DXIL=1` is an opt-in experiment on Intel's native Windows
+D3D12 driver. It packs translated host shader bytecode of at least 16 KiB only
+if the payload shrinks by at least 20%. The original byte vector is released.
+A pipeline builder expands the exact same bytes once per stage, holds them
+through cache-key calculation and pipeline creation, then drops the temporary
+bytes. Binding metadata, shader selection, disk caches and their identities,
+and pipeline residency are unchanged. Existing pipelines do not unpack code
+on each frame. Loading or creating new pipelines can take longer; evaluate
+that trade-off before enabling by default.
+
+With `LARP_COMMIT_DIAG=1`, look for `commit diag: shader storage` in both
+runs. `saved_dxil_bytes` is the reduction in bytecode payload retained by
+LARP, not a measurement of total process commit. Compare the regular
+`process commit` line after the same route and time in-world. Use the same
+build and warm caches; restart between `LARP_ARC_COMPACT_DXIL=0` and `1`.
+Keep `LARP_ARC_BATCH_INDIRECT` and graphics settings unchanged for this A/B.
+Do not promote the experiment if it fails to lower commit or if it worsens
+loading or gameplay stalls enough to outweigh the saving.

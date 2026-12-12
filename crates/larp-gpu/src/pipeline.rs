@@ -16,6 +16,7 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -78,10 +79,22 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static DXIL_COMPACT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Log host shader storage in ordinary builds; the driver has its own memory.
+pub(crate) fn commit_diag_shaders() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [containers, container_bytes, translations, retained_dxil_bytes] = kept();
+    tracing::info!(
+        containers, container_bytes, translations, retained_dxil_bytes,
+        packed_shaders = DXIL_COMPACT[0].load(Relaxed),
+        saved_dxil_bytes = DXIL_COMPACT[1].load(Relaxed),
+        "commit diag: shader storage"
+    );
+}
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [
@@ -120,6 +133,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
+    // If present, host.dxil is empty; the binding metadata remains unchanged.
+    packed_dxil: Option<packed_code::PackedCode>,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`program_write_flags`]);
     /// true when its code is not known.
@@ -135,6 +150,34 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+}
+
+impl Translated {
+    /// The bytes are kept alive by the pipeline builder through Create*PipelineState.
+    pub(crate) fn dxil(&self) -> Option<Cow<'_, [u8]>> {
+        let result = packed_code::materialize(&self.host.dxil, self.packed_dxil.as_ref());
+        if result.is_none() {
+            tracing::error!("in-memory shader code did not decompress; no invalid bytes sent to driver");
+        }
+        result
+    }
+
+    fn keep_code(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        static ON: OnceLock<bool> = OnceLock::new();
+        let mut stored = self.host.dxil.len();
+        if crate::host::is_intel()
+            && *ON.get_or_init(|| larp_core::switch::on("LARP_ARC_COMPACT_DXIL"))
+            && let Some(packed) = packed_code::PackedCode::take_if_worthwhile(&mut self.host.dxil)
+        {
+            DXIL_COMPACT[0].fetch_add(1, Relaxed);
+            DXIL_COMPACT[1].fetch_add((stored - packed.len()) as u64, Relaxed);
+            stored = packed.len();
+            self.packed_dxil = Some(packed);
+        }
+        KEPT[3].fetch_add(stored as u64, Relaxed);
+        KEPT[2].fetch_add(1, Relaxed);
+    }
 }
 
 impl Shader {
@@ -204,8 +247,6 @@ impl Shader {
                              since they met"
                         );
                     }
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -260,6 +301,9 @@ impl Shader {
                         }
                     }
                 }
+                if let Ok(t) = &mut done {
+                    t.keep_code();
+                }
                 done.ok()
             },
         )
@@ -290,7 +334,7 @@ impl Shader {
                 let done = translate(&self.container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -301,6 +345,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        t.keep_code();
                         Some(t)
                     }
                     Err(e) => {
@@ -366,7 +411,8 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let first_dxil = first.translated()?.dxil()?;
+    let host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -374,15 +420,18 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         }
     };
     let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let mut t = Translated {
         host,
+        packed_dxil: None,
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
         stores_images: false,
         threads: None,
         replaced: false,
-    }));
+    };
+    t.keep_code();
+    let _ = translated.set(Some(t));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
@@ -452,7 +501,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, packed_dxil: None, used, stores, stores_by_address, stores_images, threads, replaced: false }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -971,6 +1020,7 @@ pub(crate) mod host;
 mod known;
 mod make;
 mod manifest;
+mod packed_code;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
