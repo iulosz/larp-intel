@@ -3273,23 +3273,20 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    /// Brings the host list up to date and returns the pipeline actually bound.
+    fn prepare<'p>(&mut self, list: &HostList, indexed: bool) -> Option<&'p HostPipeline> {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for<'p>(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'p HostPipeline> {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return None;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -3297,10 +3294,10 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return None;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -3310,7 +3307,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        Some(p)
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -4478,6 +4475,7 @@ impl State {
         list.note_program("dispatch", || self.program_name());
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let sample = crate::cardzones::sparse_pipeline_begin(list, p, "dispatch");
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4497,6 +4495,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        crate::cardzones::sparse_pipeline_end(list, sample);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -5294,7 +5293,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true);
+        let ran = self.prepare_for(list, false, true).is_some();
         if ran {
             // List7 is required when the host list is made and inherits
             // DispatchMesh from List6. Reuse that interface per dispatch.
@@ -6671,12 +6670,12 @@ impl State {
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let pipeline = ready.filter(|_| !rects || self.rectangles(list, vertices, first));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
-        if ran {
+        if let Some(p) = pipeline {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (vertices / 3 * 6, 0)
@@ -6700,11 +6699,13 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let sample = crate::cardzones::sparse_pipeline_begin(list, p, "draw");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::cardzones::sparse_pipeline_end(list, sample);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -6717,8 +6718,8 @@ impl State {
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        self.queried(list, ran);
-        if !ran {
+        self.queried(list, pipeline.is_some());
+        if pipeline.is_none() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -6981,8 +6982,8 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
-        let ran = !lost && self.prepare(list, true);
-        if ran {
+        let pipeline = (!lost).then(|| self.prepare(list, true)).flatten();
+        if let Some(p) = pipeline {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -7000,11 +7001,13 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let sample = crate::cardzones::sparse_pipeline_begin(list, p, "indexed draw");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::cardzones::sparse_pipeline_end(list, sample);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7017,8 +7020,8 @@ impl State {
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        self.queried(list, ran);
-        if !ran {
+        self.queried(list, pipeline.is_some());
+        if pipeline.is_none() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -7192,16 +7195,16 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at, batch_sig.filter(|_| batched))
         };
-        let ran = match kind {
+        let pipeline = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
-            _ => false,
+            DISPATCH => self.bind(list, p, true).then_some(p),
+            _ => None,
         };
-        if !ran {
+        let Some(pipeline) = pipeline else {
             why("prepare failed");
             return false;
-        }
+        };
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -7229,6 +7232,15 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        // Preserve the Arc mesh-rest workaround exactly: insert no
+        // timestamp with a mesh PSO still bound after its dispatch.
+        let sample = if kind == MESH {
+            None
+        } else {
+            crate::cardzones::sparse_pipeline_begin(
+                list, pipeline, if kind == DISPATCH { "indirect dispatch" } else { "indirect draw" },
+            )
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7265,6 +7277,7 @@ impl State {
                 )
             }
         };
+        crate::cardzones::sparse_pipeline_end(list, sample);
         if kind == MESH && (crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct()) {
             list.leave_mesh();
         }

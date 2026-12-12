@@ -224,6 +224,48 @@ pub(crate) struct OnList {
 }
 
 const SPARSE_MARKS: usize = 7;
+// Leave the original phase queries untouched. Two extra pairs, at most
+// one post-processing and one lighting command per sampled list.
+const SPARSE_PIPELINE_MARKS: usize = 2;
+const SPARSE_PIPELINE_START: u32 = SPARSE_MARKS as u32 + 1;
+const SPARSE_QUERY_COUNT: u32 = SPARSE_PIPELINE_START + 2 * SPARSE_PIPELINE_MARKS as u32;
+
+fn sparse_pipeline_target(phase: &str) -> Option<usize> {
+    match phase {
+        "phase 15: scene, post effects" => Some(0),
+        "phase 1: lighting" => Some(1),
+        _ => None,
+    }
+}
+
+fn pipeline_query_slot(sample: usize) -> u32 {
+    SPARSE_PIPELINE_START + 2 * sample as u32
+}
+
+struct SparsePipelineBudget {
+    skip: [u8; SPARSE_PIPELINE_MARKS],
+    used: [bool; SPARSE_PIPELINE_MARKS],
+}
+
+impl SparsePipelineBudget {
+    fn new(seed: u64) -> Self {
+        // Rotate through the first four commands rather than always timing
+        // the first one. One in four lists can still sample a lone command.
+        Self { skip: [(seed % 4) as u8, ((seed % 4 + 1) % 4) as u8], used: [false; SPARSE_PIPELINE_MARKS] }
+    }
+
+    fn admit(&mut self, target: usize) -> bool {
+        if self.used[target] {
+            return false;
+        }
+        if self.skip[target] != 0 {
+            self.skip[target] -= 1;
+            return false;
+        }
+        self.used[target] = true;
+        true
+    }
+}
 const SPARSE_POOL_LIMIT: u8 = 8;
 const SPARSE_PER_SECOND: u8 = 3;
 const SPARSE_EVERY_LISTS: u64 = 97;
@@ -236,6 +278,30 @@ static SPARSE_ALLOCATED: AtomicU8 = AtomicU8::new(0);
 static SPARSE_FREE: Mutex<Vec<SparseStamps>> = Mutex::new(Vec::new());
 type SparseTotals = std::collections::BTreeMap<&'static str, (u64, u64)>;
 static SPARSE_RESULTS: [Mutex<SparseTotals>; 2] = [const { Mutex::new(SparseTotals::new()) }; 2];
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct SparsePipelineKey {
+    phase: &'static str,
+    command: &'static str,
+    shaders: std::sync::Arc<str>,
+    quad_variant: bool,
+}
+
+struct SparsePipelineEntry {
+    key: SparsePipelineKey,
+    finished: bool,
+}
+
+#[derive(Default)]
+struct SparsePipelineTotal {
+    commands: u64,
+    ticks: u64,
+    longest: u64,
+}
+
+type SparsePipelineTotals = std::collections::BTreeMap<SparsePipelineKey, SparsePipelineTotal>;
+static SPARSE_PIPELINE_RESULTS: [Mutex<SparsePipelineTotals>; 2] =
+    [const { Mutex::new(SparsePipelineTotals::new()) }; 2];
 
 /// Opt-in lightweight sampling only; never enables the existing heavy mode.
 pub fn sparse_enabled() -> bool {
@@ -272,10 +338,13 @@ struct SparseProbe {
     len: usize,
     ended: bool,
     closed: bool,
+    pipeline_budget: SparsePipelineBudget,
+    pipelines: [Option<SparsePipelineEntry>; SPARSE_PIPELINE_MARKS],
+    pipeline_len: usize,
 }
 
 impl SparseProbe {
-    fn new() -> Option<Self> {
+    fn new(seed: u64) -> Option<Self> {
         let reused = SPARSE_FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let stamps = match reused {
             Some(stamps) => stamps,
@@ -283,14 +352,23 @@ impl SparseProbe {
                 SPARSE_ALLOCATED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     (n < SPARSE_POOL_LIMIT).then(|| n + 1)
                 }).ok()?;
-                let Some(s) = stamps(SPARSE_MARKS as u32 + 1) else {
+                let Some(s) = stamps(SPARSE_QUERY_COUNT) else {
                     SPARSE_ALLOCATED.fetch_sub(1, Ordering::Relaxed);
                     return None;
                 };
                 SparseStamps(s)
             }
         };
-        Some(Self { stamps: Some(stamps), names: [""; SPARSE_MARKS], len: 0, ended: false, closed: false })
+        Some(Self {
+            stamps: Some(stamps),
+            names: [""; SPARSE_MARKS],
+            len: 0,
+            ended: false,
+            closed: false,
+            pipeline_budget: SparsePipelineBudget::new(seed),
+            pipelines: [const { None }; SPARSE_PIPELINE_MARKS],
+            pipeline_len: 0,
+        })
     }
 
     fn stamp(&self, list: &HostList) {
@@ -331,14 +409,16 @@ fn sparse_mark(list: &HostList) {
         return;
     }
     if old == 0 {
-        if SPARSE_LEFT.load(Ordering::Relaxed) == 0
-            || !SPARSE_LISTS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SPARSE_EVERY_LISTS)
-            || !sparse_take_permit()
-        {
+        if SPARSE_LEFT.load(Ordering::Relaxed) == 0 {
             zones.sparse_key.store(1, Ordering::Relaxed);
             return;
         }
-        let Some(probe) = SparseProbe::new() else {
+        let ordinal = SPARSE_LISTS.fetch_add(1, Ordering::Relaxed);
+        if !ordinal.is_multiple_of(SPARSE_EVERY_LISTS) || !sparse_take_permit() {
+            zones.sparse_key.store(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(probe) = SparseProbe::new(ordinal / SPARSE_EVERY_LISTS) else {
             zones.sparse_key.store(1, Ordering::Relaxed);
             return;
         };
@@ -357,6 +437,47 @@ fn sparse_mark(list: &HostList) {
     }
 }
 
+/// Time one actual title command, not the whole span between phase marks.
+#[inline]
+pub(crate) fn sparse_pipeline_begin(
+    list: &HostList,
+    pipeline: &crate::pipeline::host::HostPipeline,
+    command: &'static str,
+) -> Option<usize> {
+    // Unsampled lists take one relaxed load; no pipeline name or lock.
+    if list.zones.sparse_key.load(Ordering::Relaxed) <= 1 {
+        return None;
+    }
+    let phase = SCOPE.get()?;
+    let target = sparse_pipeline_target(phase)?;
+    let mut probe = list.zones.sparse.lock().unwrap_or_else(|e| e.into_inner());
+    let p = probe.as_mut()?;
+    if p.pipeline_len == SPARSE_PIPELINE_MARKS || !p.pipeline_budget.admit(target) {
+        return None;
+    }
+    let stamps = p.stamps.as_ref()?;
+    let sample = p.pipeline_len;
+    // SAFETY: this open list owns the ticket until submission completes.
+    unsafe { list.list.EndQuery(&stamps.0.heap, D3D12_QUERY_TYPE_TIMESTAMP, pipeline_query_slot(sample)) };
+    p.pipelines[sample] = Some(SparsePipelineEntry {
+        key: SparsePipelineKey { phase, command, shaders: pipeline.name.clone(), quad_variant: pipeline.quad_stage },
+        finished: false,
+    });
+    p.pipeline_len += 1;
+    Some(sample)
+}
+
+#[inline]
+pub(crate) fn sparse_pipeline_end(list: &HostList, sample: Option<usize>) {
+    let Some(sample) = sample else { return };
+    let mut probe = list.zones.sparse.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = probe.as_mut() else { return };
+    let (Some(entry), Some(stamps)) = (p.pipelines[sample].as_mut(), p.stamps.as_ref()) else { return };
+    // SAFETY: same recording and ticket as the beginning timestamp.
+    unsafe { list.list.EndQuery(&stamps.0.heap, D3D12_QUERY_TYPE_TIMESTAMP, pipeline_query_slot(sample) + 1) };
+    entry.finished = true;
+}
+
 fn sparse_close(list: &HostList) {
     let mut slot = list.zones.sparse.lock().unwrap_or_else(|e| e.into_inner());
     let Some(p) = slot.as_mut().filter(|p| p.len > 0) else { return };
@@ -367,6 +488,20 @@ fn sparse_close(list: &HostList) {
     // SAFETY: open list, live readback owns all the requested query slots.
     unsafe {
         list.list.ResolveQueryData(&stamps.0.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, p.len as u32 + 1, &stamps.0.back, 0);
+    }
+    // Only resolve initialized pairs; an incomplete command cannot poison
+    // other phase measurements. The destination offsets match the slots.
+    for (i, entry) in p.pipelines[..p.pipeline_len].iter().enumerate() {
+        if !entry.as_ref().is_some_and(|e| e.finished) {
+            continue;
+        }
+        let at = pipeline_query_slot(i);
+        // SAFETY: both queries are written, with their own aligned readback slots.
+        unsafe {
+            list.list.ResolveQueryData(
+                &stamps.0.heap, D3D12_QUERY_TYPE_TIMESTAMP, at, 2, &stamps.0.back, u64::from(at) * 8,
+            );
+        }
     }
     p.closed = true;
 }
@@ -388,24 +523,57 @@ fn sparse_landed(queue: usize, list: &HostList) {
             *total = total.saturating_add(pair[1] - pair[0]);
         }
     }
+    drop(sums);
+    if p.pipeline_len == 0 {
+        return;
+    }
+    let mut sums = SPARSE_PIPELINE_RESULTS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    for (i, entry) in p.pipelines[..p.pipeline_len].iter().enumerate() {
+        let Some(entry) = entry.as_ref().filter(|e| e.finished) else { continue };
+        let at = pipeline_query_slot(i) as usize;
+        // SAFETY: completed fence and this pair was resolved by sparse_close.
+        let [begin, end] = unsafe { [*stamps.0.at.add(at), *stamps.0.at.add(at + 1)] };
+        if begin == 0 || end <= begin {
+            continue;
+        }
+        let ticks = end - begin;
+        let total = sums.entry(entry.key.clone()).or_default();
+        total.commands = total.commands.saturating_add(1);
+        total.ticks = total.ticks.saturating_add(ticks);
+        total.longest = total.longest.max(ticks);
+    }
 }
 
 fn sparse_report() {
-    for (queue, results) in SPARSE_RESULTS.iter().enumerate() {
+    for (queue_index, results) in SPARSE_RESULTS.iter().enumerate() {
         let sums = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
-        if sums.is_empty() {
+        let pipelines = std::mem::take(&mut *SPARSE_PIPELINE_RESULTS[queue_index].lock().unwrap_or_else(|e| e.into_inner()));
+        if sums.is_empty() && pipelines.is_empty() {
             continue;
         }
-        let Some((_, hz)) = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue)).filter(|p| p.1 != 0)
+        let Some((_, hz)) = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue_index)).filter(|p| p.1 != 0)
         else { continue };
         let covered: u64 = sums.values().map(|p| p.0).sum();
         let mut phases: Vec<_> = sums.into_iter().collect();
         phases.sort_unstable_by_key(|(name, (_, ticks))| (std::cmp::Reverse(*ticks), *name));
-        let queue = crate::queues::name(queue);
-        tracing::info!(queue, spans = covered, "GPU pass sample: queue-local spans, not full-frame time");
+        let queue = crate::queues::name(queue_index);
+        if covered != 0 {
+            tracing::info!(queue, spans = covered, "GPU pass sample: queue-local spans, not full-frame time");
+        }
         for (phase, (spans, ticks)) in phases.into_iter().take(8) {
             let total = ticks as f64 * 1000.0 / hz as f64;
             tracing::info!(queue, phase, spans, total_ms = format_args!("{total:.2}"), mean_ms = format_args!("{:.2}", total / spans as f64), "GPU pass sample");
+        }
+        let mut pipelines: Vec<_> = pipelines.into_iter().collect();
+        pipelines.sort_unstable_by_key(|(_, p)| std::cmp::Reverse(p.ticks));
+        for (key, p) in pipelines.into_iter().take(8) {
+            let ms = |ticks: u64| ticks as f64 * 1000.0 / hz as f64;
+            tracing::info!(
+                queue, phase = key.phase, command = key.command, shaders = %key.shaders, quad_variant = key.quad_variant,
+                commands = p.commands, total_ms = format_args!("{:.3}", ms(p.ticks)),
+                mean_ms = format_args!("{:.3}", ms(p.ticks) / p.commands as f64),
+                max_ms = format_args!("{:.3}", ms(p.longest)), "GPU pipeline sample"
+            );
         }
     }
 }
@@ -417,6 +585,29 @@ fn sparse_warmup_resets_when_world_or_pipeline_condition_fails() {
     assert_eq!(sparse_warm_after(10, 999.0, true), 0);
     assert_eq!(sparse_warm_after(10, 1000.0, false), 0);
     assert_eq!(sparse_warm_after(u8::MAX, 1000.0, true), u8::MAX);
+}
+
+#[test]
+fn sparse_pipeline_budget_samples_each_target_at_most_once() {
+    assert_eq!(sparse_pipeline_target("phase 15: scene, post effects"), Some(0));
+    assert_eq!(sparse_pipeline_target("phase 1: lighting"), Some(1));
+    assert_eq!(sparse_pipeline_target("phase 11: scene, water"), None);
+    for seed in 0..16 {
+        let mut budget = SparsePipelineBudget::new(seed);
+        for (phase, expected) in [(0, seed % 4), (1, (seed + 1) % 4)] {
+            let picked: Vec<_> = (0..32).filter(|_| budget.admit(phase)).collect();
+            assert_eq!(picked, [expected]);
+        }
+    }
+}
+
+#[test]
+fn sparse_pipeline_query_slots_do_not_overlap_phase_or_each_other() {
+    assert_eq!(pipeline_query_slot(0), SPARSE_MARKS as u32 + 1);
+    for i in 1..SPARSE_PIPELINE_MARKS {
+        assert_eq!(pipeline_query_slot(i), pipeline_query_slot(i - 1) + 2);
+    }
+    assert_eq!(pipeline_query_slot(SPARSE_PIPELINE_MARKS - 1) + 2, SPARSE_QUERY_COUNT);
 }
 
 impl OnList {

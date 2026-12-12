@@ -142,3 +142,19 @@ of an entire frame. Intervals may contain unlabelled work, may overlap across
 queues, and cannot be extrapolated to full-frame costs. Only the recognized
 title builds with a matching phase hook can produce phase samples. The copy
 queue and the synchronous submission path are not included.
+
+`GPU pipeline sample` uses the same switch and list budget. It adds at most one
+ordinary draw or dispatch from post-processing (phase 15) and one from lighting
+(phase 1) per sampled list. It rotates among the first four eligible commands
+rather than always taking the first; direct and indirect mesh dispatches are
+left untouched. Only the selected commands get a pair of GPU timestamps. The
+log groups commands by phase, queue, command type and stage hashes (and marks
+the quad variant), not by every possible graphics-state variant. Indirect or
+split commands may cover several real dispatches. Compare repeated samples:
+the durations are command intervals on a queue, not isolated shader execution
+time, per-frame totals, or percentages of GPU load.
+
+To test the Arc indirect optimization separately, use the same manual build and
+warmed cache, and change only `LARP_ARC_BATCH_INDIRECT` between runs (see
+[the Arc A/B guide](arc-batched-indirect.md)). Leave sampling enabled or disabled
+consistently in both runs. No ETL or full GPU timing is required.
