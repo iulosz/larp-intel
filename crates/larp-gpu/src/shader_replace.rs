@@ -184,9 +184,8 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
-/// What the folder [`open`] read holds, taken just before [`read`]: its path
-/// and every file of it and of its variant folders, by name and bytes
-/// ([`folder_identity`]).
+/// What the folder [`open`] read holds: its path and every file of it and
+/// of its variant folders, by name and bytes ([`snapshot`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// What identifies the replacements this run uses, for the pipelines' warm
@@ -220,35 +219,73 @@ pub(crate) fn identity() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// The folder's path and its files and those of its variant folders
-/// ([`attach_variants`]), each by its path in the folder and its bytes, in
-/// sorted order; a file that does not read counts by its error's kind.
-fn folder_identity(dir: &Path) -> [u8; 32] {
+/// Startup reads the folder once: the bytes parsed below are the same ones
+/// hashed into the warm manifest. Move candidate buffers into the parser,
+/// and drop files that are only needed for the identity immediately.
+struct Snapshot {
+    identity: [u8; 32],
+    base_paths: Vec<PathBuf>,
+    payloads: HashMap<PathBuf, std::io::Result<Vec<u8>>>,
+}
+
+impl Snapshot {
+    fn take(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+        self.payloads.remove(path)
+            .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()))
+            .map_err(|e| format!("unreadable: {e}"))
+    }
+
+    fn text(&mut self, path: &Path) -> Result<String, String> {
+        String::from_utf8(self.take(path)?)
+            .map_err(|_| "unreadable: stream did not contain valid UTF-8".to_owned())
+    }
+}
+
+fn snapshot(dir: &Path) -> Result<Snapshot, String> {
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
+    let mut base_paths = Vec::new();
+    let mut payloads = HashMap::new();
     part(dir.as_os_str().as_encoded_bytes());
     for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "intel", "intel/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            part(format!("{sub}: none").as_bytes());
-            continue;
+        let entries = match std::fs::read_dir(&at) {
+            Ok(entries) => entries,
+            Err(e) if sub.is_empty() => {
+                return Err(format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()));
+            }
+            Err(_) => {
+                part(format!("{sub}: none").as_bytes());
+                continue;
+            }
         };
-        let mut names: Vec<_> =
-            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        let mut names: Vec<_> = entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
         names.sort();
         part(format!("{sub}: {}", names.len()).as_bytes());
         for name in names {
             part(name.as_encoded_bytes());
-            match std::fs::read(at.join(&name)) {
-                Ok(bytes) => part(&bytes),
+            let path = at.join(&name);
+            if sub.is_empty() {
+                base_paths.push(path.clone());
+            }
+            let data = std::fs::read(&path);
+            match &data {
+                Ok(bytes) => part(bytes),
                 Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
+            }
+            if name.to_str().is_some_and(|n| {
+                key(n, ".dxil").is_some()
+                    || (cfg!(windows) && !sub.is_empty() && key(&n.to_ascii_lowercase(), ".dxil").is_some())
+                    || (sub.is_empty() && [".views", ".interface"].iter().any(|suffix| key(n, suffix).is_some()))
+            }) {
+                payloads.insert(path, data);
             }
         }
     }
-    *hash.finalize().as_bytes()
+    Ok(Snapshot { identity: *hash.finalize().as_bytes(), base_paths, payloads })
 }
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
@@ -344,9 +381,9 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             }
             folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
+                let snapshot = snapshot(&dir)?;
+                let _ = READ_IDENTITY.set(snapshot.identity);
+                Ok(compact(read(&dir, snapshot)))
             })
         })
         .as_ref()
@@ -465,16 +502,14 @@ fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
     (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+fn read(dir: &Path, mut snapshot: Snapshot) -> HashMap<(String, &'static str), File> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     // Profiles can keep the translated game shaders for replacements that
     // are incompatible with their host descriptor layout.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
     let native: std::collections::HashSet<_> = native.split_ascii_whitespace().collect();
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let mut paths = std::mem::take(&mut snapshot.base_paths);
     paths.retain(|path| {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
@@ -487,7 +522,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
-        match load(&path) {
+        match load(&path, &mut snapshot) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -510,7 +545,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                     key.0, key.1
                 ));
             }
-            let views = views(&path);
+            let views = snapshot.text(&path).and_then(|text| views(&text));
             match views {
                 Ok((views, heap)) => {
                     let file = files.get_mut(&key).expect("checked above");
@@ -539,7 +574,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 if !files.contains_key(&key) {
                     return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
                 }
-                let interface = read_interface(&path)?;
+                let interface = read_interface(&snapshot.text(&path)?)?;
                 files.get_mut(&key).expect("checked above").interface = Some(interface);
                 Ok(())
             });
@@ -548,7 +583,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(dir, &mut files, &mut refused, &mut snapshot);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -561,14 +596,31 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     if let Some(why) = nothing_usable(files.len(), &names) {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
-    Ok(files)
+    files
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
-    if !path.is_file() {
+fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64, snapshot: &mut Snapshot) -> Option<File> {
+    #[cfg(windows)]
+    if !snapshot.payloads.contains_key(path) {
+        let alias = path.file_name().and_then(|name| name.to_str()).and_then(|expected| {
+            let mut candidates = snapshot.payloads.keys().filter(|candidate| {
+                candidate.parent() == path.parent()
+                    && candidate.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(expected))
+            });
+            let first = candidates.next()?;
+            let resolved = std::fs::canonicalize(path).ok()?;
+            std::iter::once(first).chain(candidates)
+                .find(|candidate| std::fs::canonicalize(candidate).is_ok_and(|actual| actual == resolved))
+                .cloned()
+        });
+        if let Some(data) = alias.and_then(|alias| snapshot.payloads.remove(&alias)) {
+            snapshot.payloads.insert(path.to_owned(), data);
+        }
+    }
+    if !snapshot.payloads.contains_key(path) {
         return None;
     }
-    match load(path) {
+    match load(path, snapshot) {
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
@@ -598,27 +650,28 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64, snapshot: &mut Snapshot) {
     for file in files.values_mut() {
         let fname = file
             .path
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused, snapshot).map(Box::new);
+        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused, snapshot) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
                 file,
                 "-Od wide",
                 refused,
+                snapshot,
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
-        if let Some(mut intel) = load_variant(&dir.join("intel").join(&fname), file, "Intel", refused) {
+        if let Some(mut intel) = load_variant(&dir.join("intel").join(&fname), file, "Intel", refused, snapshot) {
             intel.wide =
-                load_variant(&dir.join("intel").join("heap-2097152").join(&fname), file, "Intel wide", refused)
+                load_variant(&dir.join("intel").join("heap-2097152").join(&fname), file, "Intel wide", refused, snapshot)
                     .map(Box::new);
             file.intel = Some(Box::new(intel));
         }
@@ -663,6 +716,37 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
 
 #[cfg(test)]
 #[test]
+fn snapshot_preserves_identity_framing_and_owns_the_hashed_bytes() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-snapshot-{}-{now}", std::process::id()));
+    std::fs::create_dir_all(dir.join("intel")).unwrap();
+    let name = "002e93a6cc2aa355.compute.dxil";
+    let base = dir.join(name);
+    let variant = dir.join("intel").join(name);
+    std::fs::write(&base, b"base shader").unwrap();
+    std::fs::write(dir.join("ignored.txt"), b"also hashed").unwrap();
+    std::fs::write(&variant, b"intel shader").unwrap();
+    let mut taken = snapshot(&dir).unwrap();
+    let mut reference = blake3::Hasher::new();
+    for field in [
+        dir.as_os_str().as_encoded_bytes(), b": 2", name.as_bytes(), b"base shader", b"ignored.txt",
+        b"also hashed", b"heap-2097152: none", b"nvidia-od: none", b"nvidia-od/heap-2097152: none",
+        b"intel: 1", name.as_bytes(), b"intel shader", b"intel/heap-2097152: none",
+    ] {
+        reference.update(&(field.len() as u64).to_le_bytes());
+        reference.update(field);
+    }
+    assert_eq!(taken.identity, *reference.finalize().as_bytes());
+    std::fs::write(&base, b"modified").unwrap();
+    assert_eq!(taken.take(&base).unwrap().as_slice(), b"base shader");
+    assert_eq!(taken.take(&variant).unwrap().as_slice(), b"intel shader");
+    assert!(taken.take(&dir.join("ignored.txt")).is_err());
+    assert_ne!(snapshot(&dir).unwrap().identity, taken.identity);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
     let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
     let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
@@ -681,7 +765,7 @@ fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint(
     for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
         std::fs::write(dir.join(name), b"// source, not a container").unwrap();
     }
-    let files = read(&dir).expect("a readable folder");
+    let files = read(&dir, snapshot(&dir).unwrap());
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
     paths.sort();
     let warning = nothing_usable(files.len(), &file_names(&paths));
@@ -705,8 +789,7 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
 /// descriptor is 32 bytes), optionally followed by the word `positions`
 /// ([`View`]); and a line `heap` for a replacement that also picks
 /// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+fn views(text: &str) -> Result<(Vec<View>, bool), String> {
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
     for (n, line) in text.lines().enumerate() {
@@ -752,8 +835,7 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
 }
 
 /// What an `.interface` file declares ([`Interface`]).
-fn read_interface(path: &Path) -> Result<Interface, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+fn read_interface(text: &str) -> Result<Interface, String> {
     let mut f = Interface::default();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -799,14 +881,14 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path, snapshot: &mut Snapshot) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut bytes = snapshot.take(path)?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -1103,7 +1185,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    // Validate on a scratch interface without cloning the original DXIL.
+    // Restore it before checking the result, so refusal leaves it untouched.
+    let translated_dxil = std::mem::take(&mut host.dxil);
+    let checked = with_views(host, &file.views);
+    host.dxil = translated_dxil;
+    let with = match checked {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);

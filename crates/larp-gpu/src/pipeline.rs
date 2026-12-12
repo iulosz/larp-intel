@@ -121,14 +121,14 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
     pub(crate) used: Vec<larp_shader::UsedResource>,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
+    /// Whether the shader's code can store to buffer memory ([`program_write_flags`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]);
+    /// Whether it can store through raw addresses ([`program_write_flags`]);
     /// true when its code is not known.
     pub(crate) stores_by_address: bool,
     /// Whether it can store to textures through unordered access
-    /// ([`stores_images`]); true when its code is not known.
+    /// ([`program_write_flags`]); true when its code is not known.
     pub(crate) stores_images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
@@ -428,9 +428,16 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let mut writes = if programs.is_empty() { ALL_WRITES } else { 0 };
+    for program in &programs {
+        if writes == ALL_WRITES {
+            break;
+        }
+        writes |= program_write_flags(program);
+    }
+    let stores = writes & BUFFER_WRITE != 0;
+    let stores_by_address = writes & ADDRESS_WRITE != 0;
+    let stores_images = writes & IMAGE_WRITE != 0;
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -473,67 +480,67 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
+// The conservative protection flags are independent: raw-address writes also
+// write buffer memory, image writes do not, and unknown code assumes all three.
+const BUFFER_WRITE: u8 = 1;
+const ADDRESS_WRITE: u8 = 2;
+const IMAGE_WRITE: u8 = 4;
+const ALL_WRITES: u8 = BUFFER_WRITE | ADDRESS_WRITE | IMAGE_WRITE;
+
+/// Decode once, even when host DXIL was loaded from disk. Previously each
+/// flag decoded and allocated a complete instruction list independently.
+fn program_write_flags(program: &larp_shader::NativeProgram) -> u8 {
+    let Ok(code) = larp_shader::gfx10::decode(&program.code) else {
+        return ALL_WRITES;
     };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+    let mut flags = 0;
+    for i in &code {
+        flags |= instruction_write_flags(i.encoding, i.name());
+        if flags == ALL_WRITES {
+            break;
         }
-    })
+    }
+    flags
 }
 
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
+fn instruction_write_flags(encoding: larp_shader::gfx10::Encoding, name: Option<&str>) -> u8 {
+    use larp_shader::gfx10::Encoding;
+    let writes = |n: &str| n.contains("store") || n.contains("atomic");
+    let buffer_write = |n: &str| writes(n) && !n.contains("scratch");
+    match encoding {
+        Encoding::Mubuf | Encoding::Mtbuf if name.is_none_or(buffer_write) => BUFFER_WRITE,
+        Encoding::Smem | Encoding::Flat | Encoding::Global if name.is_none_or(buffer_write) => {
+            BUFFER_WRITE | ADDRESS_WRITE
+        }
+        Encoding::Sop1 if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) => {
+            BUFFER_WRITE | ADDRESS_WRITE
+        }
+        Encoding::Mimg if name.is_none_or(writes) => IMAGE_WRITE,
+        _ => 0,
+    }
 }
 
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+#[cfg(test)]
+#[test]
+fn consolidated_shader_write_flags_preserve_conservative_store_classes() {
+    use larp_shader::gfx10::Encoding::*;
+    for encoding in [Mubuf, Mtbuf, Smem, Flat, Global, Sop1, Mimg, Sop2] {
+        for name in [
+            None, Some("store"), Some("atomic"), Some("scratch_store"), Some("load"),
+            Some("s_setpc_b64"), Some("s_swappc_b64"),
+        ] {
+            let store = |n: &str| n.contains("store") || n.contains("atomic");
+            let address = match encoding {
+                Smem | Flat | Global => name.is_none_or(|n| store(n) && !n.contains("scratch")),
+                Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                _ => false,
+            };
+            let buffer = address || (matches!(encoding, Mubuf | Mtbuf) && name.is_none_or(|n| store(n) && !n.contains("scratch")));
+            let image = matches!(encoding, Mimg) && name.is_none_or(store);
+            let flags = instruction_write_flags(encoding, name);
+            assert_eq!((flags & BUFFER_WRITE != 0, flags & ADDRESS_WRITE != 0, flags & IMAGE_WRITE != 0), (buffer, address, image));
         }
-    })
+    }
 }
 
 #[repr(C)]
