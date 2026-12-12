@@ -27,6 +27,41 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+pub(crate) const INTEL: u32 = 0x8086;
+
+static HOST_VENDOR: AtomicU32 = AtomicU32::new(0);
+
+/// PCI vendor ID of the host D3D12 adapter (0 if no device exists yet).
+pub(crate) fn vendor() -> u32 {
+    let v = HOST_VENDOR.load(Ordering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    let _ = host();
+    HOST_VENDOR.load(Ordering::Relaxed)
+}
+
+/// True on native Windows D3D12 with an Intel GPU (e.g. Arc B580).
+pub(crate) fn is_intel_d3d12() -> bool {
+    vendor() == INTEL && !on_wine()
+}
+
+/// Queries a DXGI adapter's PCI vendor ID from its LUID (`0` if unavailable).
+fn adapter_vendor_by_luid(luid: windows::Win32::Foundation::LUID) -> u32 {
+    // SAFETY: plain DXGI query on a live adapter LUID.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|a| a.GetDesc1())
+            .map_or(0, |d| d.VendorId)
+    }
+}
+
+/// Records the selected host adapter's PCI vendor ID.
+fn record_host_vendor(vendor: u32) {
+    HOST_VENDOR.store(vendor, Ordering::Relaxed);
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -3640,6 +3675,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
+                        record_host_vendor(vendor);
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
                         } else {
@@ -3683,7 +3719,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
-    crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    let luid = unsafe { device.GetAdapterLuid() };
+    record_host_vendor(adapter_vendor_by_luid(luid));
+    crate::mfg::set_device_adapter(luid);
     Ok(device)
 }
 
