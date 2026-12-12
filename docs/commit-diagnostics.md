@@ -117,3 +117,28 @@ path for single records` in the normal log. Compare identical scenes and
 settings using the normal frame line's GPU time and present intervals, not
 only GPU utilization. This changes the layer's validation shader, not the
 title's lighting, texture or geometry settings. No GPU timing flag is needed.
+
+## Shader-loading comparison and sparse GPU pass sampling
+
+Replacement shaders and their declarations are read once. The startup code
+now hashes the same file bytes it parses, keeps the same manifest identity
+format, and skips copying the original DXIL when it will be replaced. Also,
+the three checks for native shader writes share a decode, even on a host shader
+cache hit. This changes CPU work and transient allocations, not the shader
+bytecode installed on disk or the Intel shader selection. Comparing builds
+requires matching cache conditions: the first run of a different executable
+can rebuild the warm manifest despite having the translated shaders cached.
+
+To sample after loading, set `LARP_GPU_PASS_SAMPLE=1` in `user.env`. Leave
+`LARP_CARD_TIMES` off. On native Windows, sampling arms after ten consecutive
+meter windows with at least 1,000 draws per frame and no queued host pipelines,
+and disarms on a loading or other nonqualifying window. It samples up to three
+title command lists per qualifying window, with at most seven spans per list
+and eight reusable query/readback tickets. Samples are read only after the
+normal graphics or compute fence completes, with no added blocking wait.
+
+`GPU pass sample` lines report named intervals on each queue, not the GPU time
+of an entire frame. Intervals may contain unlabelled work, may overlap across
+queues, and cannot be extrapolated to full-frame costs. Only the recognized
+title builds with a matching phase hook can produce phase samples. The copy
+queue and the synchronous submission path are not included.

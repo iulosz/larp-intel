@@ -219,6 +219,204 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    sparse_key: AtomicU64,
+    sparse: Mutex<Option<Box<SparseProbe>>>,
+}
+
+const SPARSE_MARKS: usize = 7;
+const SPARSE_POOL_LIMIT: u8 = 8;
+const SPARSE_PER_SECOND: u8 = 3;
+const SPARSE_EVERY_LISTS: u64 = 97;
+const SPARSE_WARM_WINDOWS: u8 = 10;
+
+static SPARSE_WARM: AtomicU8 = AtomicU8::new(0);
+static SPARSE_LEFT: AtomicU8 = AtomicU8::new(0);
+static SPARSE_LISTS: AtomicU64 = AtomicU64::new(0);
+static SPARSE_ALLOCATED: AtomicU8 = AtomicU8::new(0);
+static SPARSE_FREE: Mutex<Vec<SparseStamps>> = Mutex::new(Vec::new());
+type SparseTotals = std::collections::BTreeMap<&'static str, (u64, u64)>;
+static SPARSE_RESULTS: [Mutex<SparseTotals>; 2] = [const { Mutex::new(SparseTotals::new()) }; 2];
+
+/// Opt-in lightweight sampling only; never enables the existing heavy mode.
+pub fn sparse_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !larp_tracy::ON && larp_core::switch::on("LARP_GPU_PASS_SAMPLE") && !times() && !crate::host::on_wine()
+    })
+}
+
+fn sparse_warm_after(warm: u8, draws: f64, pipelines_ready: bool) -> u8 {
+    if draws >= 1000.0 && pipelines_ready { warm.saturating_add(1) } else { 0 }
+}
+
+/// Fed by the ordinary frame meter. A loading window disarms sampling;
+/// ten qualifying windows are needed again.
+pub(crate) fn sparse_second(draws: f64) {
+    if !sparse_enabled() {
+        return;
+    }
+    let warm = sparse_warm_after(SPARSE_WARM.load(Ordering::Relaxed), draws, crate::pipeline::making() == 0);
+    SPARSE_WARM.store(warm, Ordering::Relaxed);
+    SPARSE_LEFT.store(if warm >= SPARSE_WARM_WINDOWS { SPARSE_PER_SECOND } else { 0 }, Ordering::Relaxed);
+}
+
+struct SparseStamps(Stamps);
+
+// SAFETY: the pointer is into its own mapped resource. A ticket is not reused
+// until its list was discarded without execution or cleared after completion.
+unsafe impl Send for SparseStamps {}
+
+struct SparseProbe {
+    stamps: Option<SparseStamps>,
+    names: [&'static str; SPARSE_MARKS],
+    len: usize,
+    ended: bool,
+    closed: bool,
+}
+
+impl SparseProbe {
+    fn new() -> Option<Self> {
+        let reused = SPARSE_FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let stamps = match reused {
+            Some(stamps) => stamps,
+            None => {
+                SPARSE_ALLOCATED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < SPARSE_POOL_LIMIT).then(|| n + 1)
+                }).ok()?;
+                let Some(s) = stamps(SPARSE_MARKS as u32 + 1) else {
+                    SPARSE_ALLOCATED.fetch_sub(1, Ordering::Relaxed);
+                    return None;
+                };
+                SparseStamps(s)
+            }
+        };
+        Some(Self { stamps: Some(stamps), names: [""; SPARSE_MARKS], len: 0, ended: false, closed: false })
+    }
+
+    fn stamp(&self, list: &HostList) {
+        if let Some(stamps) = &self.stamps {
+            // SAFETY: this recording owns the ticket and its query slots.
+            unsafe { list.list.EndQuery(&stamps.0.heap, D3D12_QUERY_TYPE_TIMESTAMP, self.len as u32) };
+        }
+    }
+}
+
+impl Drop for SparseProbe {
+    fn drop(&mut self) {
+        if let Some(stamps) = self.stamps.take() {
+            SPARSE_FREE.lock().unwrap_or_else(|e| e.into_inner()).push(stamps);
+        }
+    }
+}
+
+fn sparse_take_permit() -> bool {
+    SPARSE_LEFT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+}
+
+fn sparse_mark(list: &HostList) {
+    const UNSCOPED: &str = "unattributed / layer work";
+    let zones = &list.zones;
+    // 0 = not considered, 1 = skipped, else the latest sampled phase key.
+    let old = zones.sparse_key.load(Ordering::Relaxed);
+    if old == 1 {
+        return;
+    }
+    let scope = SCOPE.get();
+    if old == 0 && scope.is_none() {
+        return; // unknown title fails closed
+    }
+    let name = scope.unwrap_or(UNSCOPED);
+    let key = name.as_ptr() as u64;
+    if old == key {
+        return;
+    }
+    if old == 0 {
+        if SPARSE_LEFT.load(Ordering::Relaxed) == 0
+            || !SPARSE_LISTS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SPARSE_EVERY_LISTS)
+            || !sparse_take_permit()
+        {
+            zones.sparse_key.store(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(probe) = SparseProbe::new() else {
+            zones.sparse_key.store(1, Ordering::Relaxed);
+            return;
+        };
+        *zones.sparse.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(probe));
+    }
+    zones.sparse_key.store(key, Ordering::Relaxed);
+    let mut slot = zones.sparse.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = slot.as_mut().filter(|p| !p.ended) else { return };
+    p.stamp(list);
+    if p.len == SPARSE_MARKS {
+        // End the sample at this transition rather than mislabel its tail.
+        p.ended = true;
+    } else {
+        p.names[p.len] = name;
+        p.len += 1;
+    }
+}
+
+fn sparse_close(list: &HostList) {
+    let mut slot = list.zones.sparse.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = slot.as_mut().filter(|p| p.len > 0) else { return };
+    if !p.ended {
+        p.stamp(list);
+    }
+    let Some(stamps) = &p.stamps else { return };
+    // SAFETY: open list, live readback owns all the requested query slots.
+    unsafe {
+        list.list.ResolveQueryData(&stamps.0.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, p.len as u32 + 1, &stamps.0.back, 0);
+    }
+    p.closed = true;
+}
+
+fn sparse_landed(queue: usize, list: &HostList) {
+    let Some(results) = SPARSE_RESULTS.get(queue) else { return };
+    let mut slot = list.zones.sparse.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = slot.as_mut().filter(|p| p.closed) else { return };
+    let Some(stamps) = &p.stamps else { return };
+    p.closed = false;
+    // SAFETY: relay_land confirmed the graphics/compute fence. Copy queue
+    // and unsubmitted lists never enter; the resolved slots are mapped.
+    let ticks = unsafe { std::slice::from_raw_parts(stamps.0.at, p.len + 1) };
+    let mut sums = results.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, pair) in p.names[..p.len].iter().zip(ticks.windows(2)) {
+        if pair[0] != 0 && pair[1] > pair[0] {
+            let (count, total) = sums.entry(*name).or_default();
+            *count = count.saturating_add(1);
+            *total = total.saturating_add(pair[1] - pair[0]);
+        }
+    }
+}
+
+fn sparse_report() {
+    for (queue, results) in SPARSE_RESULTS.iter().enumerate() {
+        let sums = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
+        if sums.is_empty() {
+            continue;
+        }
+        let Some((_, hz)) = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue)).filter(|p| p.1 != 0)
+        else { continue };
+        let covered: u64 = sums.values().map(|p| p.0).sum();
+        let mut phases: Vec<_> = sums.into_iter().collect();
+        phases.sort_unstable_by_key(|(name, (_, ticks))| (std::cmp::Reverse(*ticks), *name));
+        let queue = crate::queues::name(queue);
+        tracing::info!(queue, spans = covered, "GPU pass sample: queue-local spans, not full-frame time");
+        for (phase, (spans, ticks)) in phases.into_iter().take(8) {
+            let total = ticks as f64 * 1000.0 / hz as f64;
+            tracing::info!(queue, phase, spans, total_ms = format_args!("{total:.2}"), mean_ms = format_args!("{:.2}", total / spans as f64), "GPU pass sample");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_warmup_resets_when_world_or_pipeline_condition_fails() {
+    assert_eq!(sparse_warm_after(8, 1000.0, true), 9);
+    assert_eq!(sparse_warm_after(10, 999.0, true), 0);
+    assert_eq!(sparse_warm_after(10, 1000.0, false), 0);
+    assert_eq!(sparse_warm_after(u8::MAX, 1000.0, true), u8::MAX);
 }
 
 impl OnList {
@@ -228,6 +426,9 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        if sparse_enabled() && self.sparse_key.swap(0, Ordering::Relaxed) > 1 {
+            self.sparse.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
         if !on() {
             return;
         }
@@ -285,6 +486,9 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    if sparse_enabled() && list.is_title() {
+        sparse_mark(list);
+    }
     if !on() {
         return;
     }
@@ -336,6 +540,9 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
+    if list.zones.sparse_key.load(Ordering::Relaxed) > 1 {
+        sparse_close(list);
+    }
     if !on() {
         return;
     }
@@ -736,6 +943,9 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
+    if list.zones.sparse_key.load(Ordering::Relaxed) > 1 {
+        sparse_landed(queue, list);
+    }
     if !on() {
         return;
     }
@@ -950,6 +1160,9 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
+    if sparse_enabled() {
+        sparse_report();
+    }
     if !times() {
         return;
     }
