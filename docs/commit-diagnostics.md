@@ -68,3 +68,20 @@ for rollback. The change cannot be expected to remove driver or title memory.
 Use [Microsoft's WPR resource profiles](https://learn.microsoft.com/windows-hardware/test/wpt/built-in-recording-profiles).
 Do not treat high occupancy alone as a fault: compare real frame intervals,
 RAM pressure, and device-removal errors at the same visual settings.
+
+## Preview: cap speculative graphics pipeline retention
+
+For an A/B comparison on the same executable, use
+`LARP_KEEP_DRAWN_PIPELINES=1` for the baseline and
+`LARP_KEEP_DRAWN_PIPELINES=cap:1024` for the candidate. Restart between
+runs. Keep the existing cache, save, settings and route; do not record a WPR
+trace for this comparison. Compare `process commit`, physical RAM available,
+and the p95/p99 frame intervals after world entry and through five minutes of
+the same route. Keep the two play logs. The startup report's `drawn_cap_slots`
+shows the speculative slots retained when the cap is in use.
+
+This bounds draw-history admissions, not total live graphics or compute
+pipelines, and it is not a byte limit. Pipelines requested during gameplay can
+still become live; reducing warm retention may trade lower startup commit for
+first-use stalls, and may not reduce steady-state commit after a long session.
+The normal behavior is unchanged when the cap is unset.

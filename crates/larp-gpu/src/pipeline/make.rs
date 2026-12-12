@@ -198,7 +198,7 @@ impl Pending {
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
         let defer_compute = compute && *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let prefer_drawn = !compute && keep_drawn_pipeline(&self.key);
         // Loading draw history for the first time can publish a commit pause.
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // A quad mask variant is kept once made, under the same commit
@@ -215,6 +215,21 @@ impl Pending {
         // A compute pipeline deferred to its first dispatch (`LARP_DEFER_CACHED_COMPUTE`)
         // is not kept resident.
         let always_keep = (compute && !defer_compute) || keep_graphics_pipelines();
+        // Cap only speculative retention from draw history. Compute, quad, world
+        // load, and pipelines already requested by this run keep their old policy.
+        let mut drawn_slot = None;
+        let keep_drawn = if prefer_drawn && !always_keep && !keep_quad && !world {
+            match drawn_retention() {
+                DrawnRetention::Capped(limit) if self.asked.load(Ordering::Relaxed) == u64::MAX => {
+                    drawn_slot = DrawnSlot::reserve(&DRAWN_SLOTS, limit);
+                    drawn_slot.is_some()
+                }
+                DrawnRetention::Capped(_) | DrawnRetention::Off => false,
+                DrawnRetention::Unlimited => true,
+            }
+        } else {
+            prefer_drawn
+        };
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
@@ -284,7 +299,13 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let speculative = drawn_slot.is_some()
+                && keep_finished
+                && made.is_some()
+                && self.asked.load(Ordering::Relaxed) == u64::MAX;
+            if self.made.set(made).is_ok() && speculative && let Some(slot) = drawn_slot.take() {
+                slot.retain();
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             // On an Intel card under Windows the pipeline nobody took goes once the
@@ -472,20 +493,72 @@ static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
-fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawnRetention {
+    Off,
+    Unlimited,
+    Capped(u64),
+}
+
+fn parse_drawn_retention(value: Option<&str>) -> DrawnRetention {
+    let Some(value) = value.map(str::trim) else { return DrawnRetention::Unlimited };
+    let word = value.to_ascii_lowercase();
+    match word.as_str() {
+        "0" | "off" | "false" | "no" => DrawnRetention::Off,
+        _ => match word.strip_prefix("cap:").and_then(|n| n.parse::<u64>().ok()) {
+            Some(0) => DrawnRetention::Off,
+            Some(n) => DrawnRetention::Capped(n),
+            None => DrawnRetention::Unlimited,
+        },
+    }
+}
+
+fn drawn_retention() -> DrawnRetention {
+    static POLICY: OnceLock<DrawnRetention> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+            return DrawnRetention::Off;
+        }
+        let policy = parse_drawn_retention(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref());
+        if let DrawnRetention::Capped(limit) = policy {
+            tracing::info!(limit, "pipelines: limiting speculative draw-history retention");
+        }
+        policy
     })
 }
 
 fn keep_drawn_pipelines_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        // The same reading as the preload run's own check (`preload_asked`),
-        // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
-    })
+    drawn_retention() != DrawnRetention::Off
+}
+
+// Includes builds in flight so concurrent workers cannot overshoot. Successful
+// speculative admissions are counted for the session; this is not an eviction
+// policy, and never frees a driver object already in use by a command list.
+static DRAWN_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+struct DrawnSlot<'a> {
+    used: &'a AtomicU64,
+    retained: bool,
+}
+
+impl<'a> DrawnSlot<'a> {
+    fn reserve(used: &'a AtomicU64, limit: u64) -> Option<Self> {
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then(|| n + 1))
+            .ok()?;
+        Some(Self { used, retained: false })
+    }
+
+    fn retain(mut self) {
+        self.retained = true;
+    }
+}
+
+impl Drop for DrawnSlot<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            self.used.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
@@ -2035,6 +2108,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        drawn_cap_slots = DRAWN_SLOTS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -3913,18 +3987,38 @@ mod tests {
 
     #[test]
     fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
-        assert!(parse_keep_drawn_pipelines(None));
-        assert!(parse_keep_drawn_pipelines(Some("")));
-        assert!(parse_keep_drawn_pipelines(Some("1")));
-        assert!(parse_keep_drawn_pipelines(Some("on")));
-        assert!(!parse_keep_drawn_pipelines(Some("0")));
-        assert!(!parse_keep_drawn_pipelines(Some("off")));
-        assert!(!parse_keep_drawn_pipelines(Some("FALSE")));
-        assert!(!parse_keep_drawn_pipelines(Some(" no ")));
+        for value in [None, Some(""), Some("1"), Some("on")] {
+            assert_eq!(parse_drawn_retention(value), DrawnRetention::Unlimited);
+        }
+        for value in ["0", "off", "FALSE", " no ", "cap:0"] {
+            assert_eq!(parse_drawn_retention(Some(value)), DrawnRetention::Off);
+        }
+        assert_eq!(parse_drawn_retention(Some(" cap:1024 ")), DrawnRetention::Capped(1024));
 
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn speculative_retention_reservations_bound_concurrent_workers_and_return_unused_slots() {
+        let used = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                scope.spawn(|| {
+                    if let Some(slot) = DrawnSlot::reserve(&used, 8) {
+                        slot.retain();
+                    }
+                });
+            }
+        });
+        assert_eq!(used.load(Ordering::Relaxed), 8);
+        assert!(DrawnSlot::reserve(&used, 8).is_none());
+        let pending = DrawnSlot::reserve(&used, 9).unwrap();
+        assert!(DrawnSlot::reserve(&used, 9).is_none());
+        drop(pending);
+        assert!(DrawnSlot::reserve(&used, 9).is_some());
+        assert_eq!(used.load(Ordering::Relaxed), 8);
     }
 
     #[test]
