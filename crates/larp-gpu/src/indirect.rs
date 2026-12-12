@@ -23,7 +23,9 @@
 //! tail slots. Each list has a budget (2^27 vertex instances or threads,
 //! groups counted as 64 threads, mesh groups as 128): active records past it
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
-//! garbage records cannot run for seconds either.
+//! garbage records cannot run for seconds either. Native Intel hosts use a
+//! one-thread specialization when the caller requests exactly one record;
+//! the original group profile remains the fallback.
 //!
 //! A draw record of 2^23 or more vertices or indices an instance, and a
 //! mesh record over 65,535 groups, is a slot the title has not filled (it
@@ -76,6 +78,30 @@ static const uint SPLIT = 4;
 // compare and swap per record, 64 threads racing for one word, cost a
 // round for each record, and in memory the CPU maps (where the
 // budget was) every atomic crosses the bus on a card of its own.
+#ifdef SINGLE_RECORD
+// No group-shared memory or group barrier is needed for one record.
+// Keep the original saturating update, even when this record cannot fit.
+bool charge_single(uint cost) {
+    if (cost == 0u) {
+        return true;
+    }
+    uint before;
+    InterlockedOr(budget[0], 0u, before);
+    while (before < BUDGET) {
+        uint room = BUDGET - before;
+        uint next = before + min(cost, room);
+        uint prev;
+        InterlockedCompareExchange(budget[0], before, next, prev);
+        if (prev == before) {
+            return cost <= room;
+        }
+        before = prev;
+    }
+    return false;
+}
+
+[numthreads(1, 1, 1)]
+#else
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint group_all_fit;
@@ -83,6 +109,7 @@ groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
 [numthreads(64, 1, 1)]
+#endif
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
@@ -110,6 +137,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
+#ifdef SINGLE_RECORD
+    if (!active) {
+        return;
+    }
+#endif
     uint stride_words = stride / 4u;
     uint src_at = (args_offset / 4u) + id.x * stride_words;
     uint dst_at = id.x * stride_words;
@@ -119,12 +151,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
+#ifndef SINGLE_RECORD
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
         changed_count = 0;
         group_all_fit = 0;
     }
+#endif
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
@@ -171,6 +205,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+#ifdef SINGLE_RECORD
+    bool over = !charge_single(cost);
+    uint was;
+    if (rkind > 2 && asked != 0u) {
+        InterlockedMax(budget[1], asked, was);
+        InterlockedAdd(budget[2], min(asked, 1u << 24), was);
+    }
+    uint3 checked_record = over ? uint3(0, 0, 0)
+        : (rkind <= 1 ? uint3(draw_counts, 0u) : groups);
+    if (any(checked_record != orig)) {
+        InterlockedAdd(budget[5], 1u, was);
+    }
+    InterlockedAdd(budget[6], 1u, was);
+#else
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && rkind > 2 && asked != 0) {
@@ -278,6 +326,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
+#endif
     if (rkind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -314,6 +363,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    single: Option<ID3D12PipelineState>,
+}
+
+impl Clamp {
+    /// The one-thread shader is valid only for a dispatch of one record.
+    fn for_records(&self, records: u32) -> &ID3D12PipelineState {
+        if records == 1
+            && let Some(single) = &self.single
+        {
+            static USED: std::sync::Once = std::sync::Once::new();
+            USED.call_once(|| tracing::info!("indirect clamp: using one-thread GPU path for single records"));
+            return single;
+        }
+        &self.pso
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -343,15 +407,33 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
 
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+    make_for(device, crate::host::is_intel())
 }
 
-fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+fn make_for(device: &ID3D12Device, specialize: bool) -> windows::core::Result<Clamp> {
+    let root = root_signature(device)?;
+    let pso = make_pipeline(device, &root, SOURCE)?;
+    let single = if specialize {
+        let source = format!("#define SINGLE_RECORD 1\n{SOURCE}");
+        match make_pipeline(device, &root, &source) {
+            Ok(single) => Some(single),
+            Err(e) => {
+                tracing::warn!(error = %e, "single-record indirect clamp unavailable; keeping the general clamp");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Clamp { root, pso, single })
 }
 
-/// The clamp compiled from `source`.
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+/// Both profiles write the same record using the same root parameters.
+fn make_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    source: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -384,20 +466,18 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
+        })
     }
 }
 
@@ -770,13 +850,20 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     // scratch destination stays `COMMON`, as the host copies do.
     unsafe {
         let mut bound = false;
+        let mut pipeline = None;
         for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
             if records == 0 {
                 continue;
             }
             if !bound {
                 l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
+            }
+            let wanted = c.for_records(records);
+            if pipeline != Some(wanted) {
+                l.SetPipelineState(wanted);
+                pipeline = Some(wanted);
+            }
+            if !bound {
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }
@@ -809,28 +896,31 @@ mod clamp_shader_tests {
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        let single = format!("#define SINGLE_RECORD 1\n{SOURCE}");
+        for source in [SOURCE, single.as_str()] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static source string and entry/target literals live for the call.
+            let res = unsafe {
+                D3DCompile(
+                    source.as_ptr().cast(),
+                    source.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(unsafe { blob.GetBufferSize() } > 0);
+        }
     }
 
     #[test]
@@ -841,7 +931,9 @@ mod clamp_shader_tests {
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
             .expect("D3D12CreateDevice failed");
         let device = device.expect("D3D12 device");
-        let clamp = make_for(&device).expect("compile clamp pipeline");
+        let clamp = make_for(&device, true).expect("compile clamp pipeline");
+        assert!(clamp.single.is_some(), "compile the single-record profile");
+        let general = make_for(&device, false).expect("compile general clamp reference");
 
         // Helper for a mapped shared UAV buffer (CPU write-back + GPU read/write).
         let make_shared = |bytes: u64| -> (ID3D12Resource, *mut u32) {
@@ -968,6 +1060,31 @@ mod clamp_shader_tests {
             }
         }
 
+        // Same inputs, count and initial budget for each GPU profile:
+        // fit, rejected with saturated budget, zero count, and mesh limit.
+        let (count_zero, _) = make_shared(256);
+        let (count_one, count_one_p) = make_shared(256);
+        // SAFETY: initialized mapped count buffer.
+        unsafe { *count_one_p = 1 };
+        let pair = |initial: u32| {
+            std::array::from_fn::<_, 2, _>(|_| {
+                let (out, out_p) = make_shared(256);
+                let (meter, meter_p) = make_shared(256);
+                // SAFETY: mapped buffers with room for a record and budget.
+                unsafe {
+                    for i in 0..4 {
+                        *out_p.add(i) = 0xba5e;
+                    }
+                    *meter_p = initial;
+                }
+                (out, out_p, meter, meter_p)
+            })
+        };
+        let fit = pair(0);
+        let full = pair((1 << 27) - 100);
+        let absent = pair(0);
+        let single_mesh = pair(0);
+
         // SAFETY: plain D3D12 command queue/list execution and fence sync.
         unsafe {
             let queue: ID3D12CommandQueue = device
@@ -1034,6 +1151,19 @@ mod clamp_shader_tests {
                 0,
             ));
 
+            for (buffers, input, count, layout) in [
+                (&fit, (&src, 0), Some((&count_one, 0)), (0, 16, 1)),
+                (&full, (&src, 0), None, (0, 16, 1)),
+                (&absent, (&src, 0), Some((&count_zero, 0)), (0, 16, 1)),
+                (&single_mesh, (&mesh_src, 24), None, (10, 12, 1)),
+            ] {
+                for (profile, (out, _, meter, _)) in [&general, &clamp].into_iter().zip(buffers) {
+                    assert!(record_clamp_at(
+                        profile, &list, (out, 0), meter.GetGPUVirtualAddress(), input, count, layout, 0,
+                    ));
+                }
+            }
+
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
@@ -1042,6 +1172,16 @@ mod clamp_shader_tests {
             fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
             WaitForSingleObject(event, INFINITE);
             let _ = CloseHandle(event);
+
+            for [(_, old_args, _, old_budget), (_, new_args, _, new_budget)] in [&fit, &full, &absent, &single_mesh] {
+                assert_eq!(std::slice::from_raw_parts(*old_args, 4), std::slice::from_raw_parts(*new_args, 4));
+                assert_eq!(std::slice::from_raw_parts(*old_budget, 10), std::slice::from_raw_parts(*new_budget, 10));
+            }
+            assert_eq!(*fit[1].3, 300);
+            assert_eq!(*full[1].3, 1 << 27);
+            assert_eq!(*absent[1].1, 0xba5e, "zero count must not write the destination");
+            assert_eq!(*absent[1].3.add(6), 0, "zero count must not charge or count");
+            assert_eq!(*single_mesh[1].3.add(5), 1, "the mesh sentinel must still be clamped");
 
             // Verify Case 1 (70 draws across 2 groups: record 5 sentinel -> 0, all 69 valid preserved).
             assert_eq!((*dst_p.add(0), *dst_p.add(1), *dst_p.add(2), *dst_p.add(3)), (100, 3, 7, 11));

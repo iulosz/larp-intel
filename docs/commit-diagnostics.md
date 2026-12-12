@@ -100,3 +100,20 @@ Keep the same DRED setting, pipeline cap, route and graphics settings when
 comparing builds. Use the ordinary log to compare the preparation time,
 per-window frame-time p95/p99 and maximum, and process commit. A CPU recording
 change does not by itself reduce the GPU's render workload.
+
+## GPU: single-record indirect validation on Intel
+
+Native Intel hosts try a one-thread shader for the layer's clamp when an
+indirect operation requests exactly one record. The generic 64-thread shader
+is still used for multi-record requests and is the fallback if the specialized
+pipeline cannot be created. The single-record shader preserves the count
+buffer behavior, argument limits, the saturating work budget and diagnostic
+counters. Synchronization between the clamp and the following indirect
+execution is unchanged; the three barriers removed are internal to the
+one-record workgroup.
+
+The first recorded use is identified by `indirect clamp: using one-thread GPU
+path for single records` in the normal log. Compare identical scenes and
+settings using the normal frame line's GPU time and present intervals, not
+only GPU utilization. This changes the layer's validation shader, not the
+title's lighting, texture or geometry settings. No GPU timing flag is needed.
