@@ -55,7 +55,7 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bit 4: write the batched split layout.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -341,6 +341,26 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
+#ifdef BATCHED_SPLIT
+            if ((has_count & 16u) != 0) {
+                // ExecuteIndirect reads [root group base, x, y, z] per
+                // command, followed by its count at dword 16. Only the
+                // non-empty prefix is consumed. Bounds and budget above
+                // are exactly those used for the old split path.
+                uint n = (groups.y != 0u && groups.z != 0u)
+                    ? (groups.x + 65534u) / 65535u : 0u;
+                for (uint part = 0; part < n; part++) {
+                    uint before = part * 65535u;
+                    uint at = part * 4u;
+                    dst_args[at] = before;
+                    dst_args[at + 1u] = min(groups.x - before, 65535u);
+                    dst_args[at + 2u] = groups.y;
+                    dst_args[at + 3u] = groups.z;
+                }
+                dst_args[SPLIT * 4u] = n;
+                return;
+            }
+#endif
             for (uint part = 0; part < SPLIT; part++) {
                 uint before = part * 65535u;
                 uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
@@ -364,6 +384,7 @@ struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     single: Option<ID3D12PipelineState>,
+    batched: std::sync::OnceLock<Option<ID3D12PipelineState>>,
 }
 
 impl Clamp {
@@ -425,7 +446,7 @@ fn make_for(device: &ID3D12Device, specialize: bool) -> windows::core::Result<Cl
     } else {
         None
     };
-    Ok(Clamp { root, pso, single })
+    Ok(Clamp { root, pso, single, batched: std::sync::OnceLock::new() })
 }
 
 /// Both profiles write the same record using the same root parameters.
@@ -531,6 +552,41 @@ fn validate_layout(
 pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+pub(crate) const BATCH_PART_BYTES: u32 = 16;
+pub(crate) const BATCH_COUNT_AT: u64 = SPLIT as u64 * BATCH_PART_BYTES as u64;
+const BATCH_BYTES: u64 = BATCH_COUNT_AT + 4;
+// Preserve 16-byte alignment of the next scratch UAV's GPU address,
+// including when it uses the original 48-byte split layout.
+const BATCH_SLOT_BYTES: u64 = BATCH_BYTES.next_multiple_of(16);
+
+/// Opt-in experiment on native Intel D3D12 only. Remove this switch after
+/// validation if batched split is a net win, or remove the experiment.
+pub(crate) fn batch_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::host::is_intel() && *ON.get_or_init(|| {
+        let on = matches!(std::env::var("LARP_ARC_BATCH_INDIRECT").ok().as_deref().map(str::trim), Some("1" | "on"));
+        if on {
+            tracing::info!("Arc batched indirect dispatch enabled (LARP_ARC_BATCH_INDIRECT=1)");
+        }
+        on
+    })
+}
+
+static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_batch() {
+    BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn report_batches(frames: f64) {
+    let n = BATCHES.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if n != 0 {
+        tracing::info!(
+            batches = n, per_frame = n as f64 / frames, calls_avoided = n * (u64::from(SPLIT) - 1),
+            "Arc batched indirect dispatch"
+        );
+    }
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
@@ -552,8 +608,29 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Same clamp/budget and split as above, in the counted indirect layout.
+pub(crate) fn bound_split_batched(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, 12, 1);
+    validate_layout(spec, src.1, None)?;
+    let c = clamp()?;
+    c.batched.get_or_init(|| {
+        let source = format!("#define SINGLE_RECORD 1\n#define BATCHED_SPLIT 1\n{SOURCE}");
+        match make_pipeline(&host()?.device, &c.root, &source) {
+            Ok(pso) => Some(pso),
+            Err(e) => {
+                tracing::warn!(error = %e, "batched split clamp unavailable; keeping separate commands");
+                None
+            }
+        }
+    }).as_ref()?;
+    let budget = list.budget()?;
+    let (dst, at) = list.indirect_slot(BATCH_SLOT_BYTES)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS | BATCHED).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+const BATCHED: u32 = 16;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -858,7 +935,11 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             if !bound {
                 l.SetComputeRootSignature(&c.root);
             }
-            let wanted = c.for_records(records);
+            let wanted = if constants[4] & BATCHED != 0 {
+                c.batched.get().and_then(Option::as_ref).expect("batched clamp installed before recording")
+            } else {
+                c.for_records(records)
+            };
             if pipeline != Some(wanted) {
                 l.SetPipelineState(wanted);
                 pipeline = Some(wanted);
@@ -1286,15 +1367,16 @@ mod tests {
     }
 
     /// The records [`bound_split`] has the card write for a dispatch of
-    /// `given` groups in x (one in y and z): recorded into a host list as
+    /// `groups` in x/y/z: recorded into a host list as
     /// a title's dispatch is, run, and copied back.
-    fn records_on_the_card(host: &crate::host::Host, given: u32) -> [[u32; 3]; SPLIT as usize] {
-        const BYTES: u64 = SPLIT as u64 * PART_BYTES;
+    fn records_on_the_card(host: &crate::host::Host, groups: [u32; 3], batched: bool) -> Vec<u32> {
+        let bytes = if batched { BATCH_BYTES } else { u64::from(SPLIT) * PART_BYTES };
         let (src, data) = host.upload_buffer(crate::hostmem::Pool::Upload, PART_BYTES).expect("upload buffer");
         // SAFETY: the upload buffer is mapped and holds one record.
-        unsafe { data.cast::<[u32; 3]>().write_unaligned([given, 1, 1]) };
+        unsafe { data.cast::<[u32; 3]>().write_unaligned(groups) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0)).expect("the clamp was recorded");
+        let (dst, at) = if batched { bound_split_batched(&clamp, (&src, 0)) } else { bound_split(&clamp, (&src, 0)) }
+            .expect("the clamp was recorded");
         clamp.close();
         host.execute(&[&clamp]);
         let mut back: Option<ID3D12Resource> = None;
@@ -1306,7 +1388,7 @@ mod tests {
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
                         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: BYTES,
+                        Width: bytes,
                         Height: 1,
                         DepthOrArraySize: 1,
                         MipLevels: 1,
@@ -1324,17 +1406,17 @@ mod tests {
         // A list of its own: the clamp's has run, and the scratch buffer
         // is in the common state again.
         let copy = host.new_list().unwrap();
-        // SAFETY: an open list; both buffers live and hold `BYTES` there.
-        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, BYTES) };
+        // SAFETY: an open list; both buffers live and hold `bytes` there.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, bytes) };
         copy.close();
         host.execute(&[&copy]);
-        let mut records = [[0u32; 3]; SPLIT as usize];
-        // SAFETY: the copy has run; the mapping holds `BYTES` bytes, as
+        let mut records = vec![0u32; bytes as usize / 4];
+        // SAFETY: the copy has run; the mapping holds `bytes` bytes, as
         // `records` does.
         unsafe {
             let mut mapped = std::ptr::null_mut();
             back.Map(0, None, Some(&mut mapped)).unwrap();
-            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), records.as_mut_ptr().cast::<u8>(), BYTES as usize);
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), records.as_mut_ptr().cast::<u8>(), bytes as usize);
             back.Unmap(0, None);
         }
         clamp.release();
@@ -1349,9 +1431,57 @@ mod tests {
         // Around what two parts held, the final gather at 2960x1664 and
         // 3840x2160, the most the parts hold, and one group over it.
         for given in [131_070, 131_071, 153_920, 259_200, SPLIT * PART, SPLIT * PART + 1] {
-            let records = records_on_the_card(host, given);
-            assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
-            assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");
+            let records = records_on_the_card(host, [given, 1, 1], false);
+            assert_eq!(records.chunks_exact(3).map(|r| r[0]).collect::<Vec<_>>(), parts(given));
+            assert!(records.chunks_exact(3).all(|r| r[1..] == [1, 1]), "{given} groups: {records:?}");
         }
     }
+
+    #[test]
+    fn batched_layout_matches_the_shader_and_d3d12_dispatch_record() {
+        assert_eq!(BATCH_PART_BYTES as usize, size_of::<u32>() + size_of::<D3D12_DISPATCH_ARGUMENTS>());
+        assert_eq!(BATCH_COUNT_AT, u64::from(SPLIT) * u64::from(BATCH_PART_BYTES));
+        assert_eq!(BATCH_BYTES, BATCH_COUNT_AT + size_of::<u32>() as u64);
+        assert_eq!(BATCH_SLOT_BYTES, 80);
+        assert_eq!((u64::from(SPLIT) * PART_BYTES) % 16, 0);
+        assert!(SOURCE.contains(&format!("(has_count & {BATCHED}u)")));
+        assert!(SOURCE.contains("uint at = part * 4u"));
+        assert!(SOURCE.contains("dst_args[SPLIT * 4u] = n"));
+    }
+
+    #[test]
+    fn counted_batch_consumes_only_the_original_nonempty_prefix() {
+        for x in 0..=SPLIT * PART + 1 {
+            let separate = parts(x);
+            let x = if x > SPLIT * PART { PART } else { x };
+            for (y, z) in [(1, 1), (0, 1), (1, 0)] {
+                let n = if y != 0 && z != 0 { x.div_ceil(PART) } else { 0 };
+                let expected = separate.iter().filter(|&&run| run != 0 && y != 0 && z != 0).count();
+                assert_eq!(n as usize, expected);
+                for part in 0..n {
+                    let base = part * PART;
+                    assert_eq!((x - base).min(PART), separate[part as usize]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12: compares the batched and separate GPU records"]
+    fn the_card_writes_only_nonempty_batched_parts() {
+        let host = crate::host::host().expect("a D3D12 host");
+        for given in [[0, 1, 1], [1, 1, 1], [PART, 1, 1], [PART + 1, 1, 1], [153_920, 1, 1],
+                      [SPLIT * PART, 1, 1], [SPLIT * PART + 1, 1, 1], [PART, 0, 1], [PART, 1, 0], [7, 2, 3]] {
+            let separate = records_on_the_card(host, given, false);
+            let batched = records_on_the_card(host, given, true);
+            let expected = separate.chunks_exact(3).filter(|r| r.iter().all(|&v| v != 0)).collect::<Vec<_>>();
+            assert_eq!(batched[(BATCH_COUNT_AT / 4) as usize] as usize, expected.len(), "{given:?}");
+            for (i, args) in expected.into_iter().enumerate() {
+                let at = i * BATCH_PART_BYTES as usize / 4;
+                assert_eq!(batched[at], i as u32 * PART, "{given:?}");
+                assert_eq!(&batched[at + 1..at + 4], args, "{given:?}");
+            }
+        }
+    }
+
 }

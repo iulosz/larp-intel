@@ -7134,7 +7134,13 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
+        let batch_sig = parts.as_ref().and_then(|&((param, dword), _)| {
+            if !crate::indirect::batch_split_enabled() {
+                return None;
+            }
+            p.split_signature.get_or_init(|| make_split_signature(p, param, dword)).as_ref()
+        });
+        let (bounded, at, batched) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -7152,9 +7158,13 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
+            let mut batched = false;
             let bounded = if parts.is_some() {
                 list.leave_mesh();
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                let src = (&args.buffer, offset);
+                let batch = batch_sig.and_then(|_| crate::indirect::bound_split_batched(list, src));
+                batched = batch.is_some();
+                batch.or_else(|| crate::indirect::bound_split(list, src))
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -7180,7 +7190,7 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (bounded, at, batch_sig.filter(|_| batched))
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -7223,12 +7233,26 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                if let Some(batch) = batched {
+                    list.keep(batch);
+                    list.list.ExecuteIndirect(
+                        batch,
+                        crate::indirect::SPLIT,
+                        &bounded,
+                        at,
+                        Some(&bounded),
+                        at + crate::indirect::BATCH_COUNT_AT,
+                    );
+                    // ExecuteIndirect resets the one root constant it changes to zero.
+                    crate::indirect::note_batch();
+                } else {
+                    for part in 0..crate::indirect::SPLIT {
+                        list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                        let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                        list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    }
+                    list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 list.list.ExecuteIndirect(
@@ -7343,6 +7367,46 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+/// The first dword of each batched indirect command sets the same group
+/// base the separate calls would set. The next three dwords are x/y/z.
+fn make_split_signature(p: &HostPipeline, param: u32, dword: u32) -> Option<ID3D12CommandSignature> {
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: param,
+                    DestOffsetIn32BitValues: dword,
+                    Num32BitValuesToSet: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: crate::indirect::BATCH_PART_BYTES,
+        NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature = None;
+    // SAFETY: both argument descriptors and this pipeline's compute root signature
+    // are live. group_base supplied a dword of this root's user-data constants.
+    let made = unsafe { crate::host::host()?.device.CreateCommandSignature(&desc, &p.root, &mut signature) };
+    if let Err(e) = made {
+        once!(error = %e, param, dword, "batched indirect signature refused; keeping separate commands");
+        return None;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(s) = signature.as_ref() {
+        crate::passes::signature(s, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
+    }
+    signature
 }
 
 /// The host command signature for one argument of `kind` with records
