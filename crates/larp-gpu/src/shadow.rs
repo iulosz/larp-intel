@@ -1720,6 +1720,7 @@ pub(crate) fn memory_line() {
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
+    crate::commit_diag::sample();
     let windows = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         windows_held(loose.values().map(|s| {

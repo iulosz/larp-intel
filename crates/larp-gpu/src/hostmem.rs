@@ -170,10 +170,12 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
+    crate::commit_diag::account(pool as usize, place as usize, bytes, false);
 }
 
 fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
+    crate::commit_diag::account(pool, place, bytes, true);
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted

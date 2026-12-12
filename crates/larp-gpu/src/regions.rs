@@ -1751,6 +1751,12 @@ fn words(flags: u64, protect: u32) -> String {
     w.join(", ")
 }
 
+/// Snapshot tracked title address ranges without holding the lock while sampling.
+pub(crate) fn commit_candidates() -> Vec<(usize, usize, u64, u32)> {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    regions.iter().map(|r| (r.base, r.len, r.flags, r.protect)).collect()
+}
+
 /// Logs the counts per frame, the reservations with most bytes read first,
 /// and once the whole table.
 pub(crate) fn log(frames: f64) {

@@ -331,6 +331,14 @@ unsafe impl Send for Idle {}
 /// graphics kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// Lists currently cached for reuse and kept after title destruction.
+/// The host's driver-owned command memory size is not exposed here.
+pub(crate) fn commit_diag_counts() -> (usize, usize, u64) {
+    let kept = KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    (kept, idle.0.len(), idle.1)
+}
+
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
